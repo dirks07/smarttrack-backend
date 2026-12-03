@@ -1,192 +1,463 @@
-const express = require('express');
-const cors = require('cors');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
-require('dotenv').config();
+import express from 'express';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import { createClient } from '@supabase/supabase-js';
+
+dotenv.config();
 
 const app = express();
-const PORT = process.env.PORT || 10000;
-const DB_FILE = path.join(__dirname, 'data.json');
 
-app.use(cors());
+app.use(cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Origin', 'X-Requested-With', 'Content-Type', 'Accept', 'Authorization']
+}));
+
 app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
 
-function loadDb() {
-  try {
-    if (!fs.existsSync(DB_FILE)) {
-      const initial = {
-        requesters: [],
-        inventory: [
-          { id: 'IT-001', name: 'Dell Inspiron 15 Laptop', category: 'Laptops', available: 5, total: 5, status: 'Available' },
-          { id: 'IT-002', name: 'Epson LCD Projector', category: 'Projectors', available: 3, total: 3, status: 'Available' },
-          { id: 'IT-003', name: 'HDMI to VGA Adapter Cable', category: 'Accessories', available: 10, total: 10, status: 'Available' },
-          { id: 'IT-004', name: 'Wireless Presenter Clicker', category: 'Accessories', available: 4, total: 4, status: 'Available' },
-          { id: 'IT-005', name: 'Cat6 Ethernet Cable (15m)', category: 'Cables', available: 8, total: 8, status: 'Available' }
-        ],
-        requests: []
-      };
-      fs.writeFileSync(DB_FILE, JSON.stringify(initial, null, 2));
-      return initial;
-    }
-    return JSON.parse(fs.readFileSync(DB_FILE, 'utf-8'));
-  } catch (err) {
-    return { requesters: [], inventory: [], requests: [] };
-  }
-}
-
-function saveDb(data) {
-  try {
-    fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
-  } catch (err) {
-    console.error('DB Write Error:', err.message);
-  }
-}
-
-// Health check
-app.get('/', (req, res) => res.json({ success: true, message: 'SmartTrack API operational.' }));
-
-// Register
-app.post(['/api/borrowers/register', '/api/public/signup'], (req, res) => {
-  const { full_name, identifier, email, department, password } = req.body;
-  if (!full_name || !identifier || !password || !email) {
-    return res.status(400).json({ success: false, error: 'All fields are required.' });
-  }
-
-  const cleanEmail = email.trim().toLowerCase();
-  const cleanId = identifier.trim().toLowerCase();
-  const db = loadDb();
-
-  const exists = (db.requesters || []).some(
-    u => (u.identifier || '').toLowerCase() === cleanId || (u.email || '').toLowerCase() === cleanEmail
-  );
-  if (exists) {
-    return res.status(400).json({ success: false, error: 'User already exists.' });
-  }
-
-  const newBorrower = {
-    identifier: identifier.trim(),
-    full_name: full_name.trim(),
-    email: cleanEmail,
-    department: department ? department.trim() : 'BSIT',
-    password: password,
-    is_active: true,
-    created_at: new Date().toISOString()
-  };
-
-  db.requesters.push(newBorrower);
-  saveDb(db);
-  return res.status(201).json({ success: true, message: 'Account registered successfully.' });
+app.get('/health', (req, res) => {
+  res.status(200).json({ status: 'ok', timestamp: Date.now() });
 });
 
-// Login
-app.post(['/api/borrowers/login', '/api/borrower/login'], (req, res) => {
-  const { identifier, password } = req.body;
-  if (!identifier || !password) {
-    return res.status(400).json({ success: false, error: 'Credentials required.' });
+const supabase = createClient(
+  process.env.SUPABASE_URL || '',
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || ''
+);
+
+// Email dispatch via Brevo REST API
+async function sendActivationEmail(recipientEmail, recipientName, token, role) {
+  const apiKey = process.env.BREVO_API_KEY;
+  if (!apiKey) {
+    console.warn('BREVO_API_KEY is not defined. Email dispatch skipped.');
+    return;
   }
 
-  const cleanId = identifier.trim().toLowerCase();
-  const db = loadDb();
-  const user = (db.requesters || []).find(
-    u => (u.identifier || '').toLowerCase() === cleanId || (u.email || '').toLowerCase() === cleanId
-  );
+  const backendUrl = process.env.APP_URL || 'https://smarttrack-backendd.onrender.com';
+  const activationUrl = `${backendUrl}/api/auth/activate?token=${token}&role=${role}`;
+  const senderEmail = process.env.SENDER_EMAIL || 'dirkshaned@gmail.com';
 
-  if (!user || user.password !== password) {
-    return res.status(401).json({ success: false, error: 'Invalid ID or Password.' });
-  }
-
-  return res.json({
-    success: true,
-    user: {
-      identifier: user.identifier,
-      full_name: user.full_name,
-      email: user.email,
-      department: user.department,
-      is_active: true
-    }
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'accept': 'application/json',
+      'api-key': apiKey,
+      'content-type': 'application/json'
+    },
+    body: JSON.stringify({
+      sender: { name: 'CDM SmartTrack', email: senderEmail },
+      to: [{ email: recipientEmail, name: recipientName }],
+      subject: 'Activate Your CDM SmartTrack Account',
+      htmlContent: `
+        <div style="background:#090d16;color:#ffffff;padding:32px;text-align:center;font-family:sans-serif;border-radius:12px;max-width:500px;margin:auto;">
+          <h2 style="color:#10b981;letter-spacing:1px;margin-bottom:12px;">CDM SMARTTRACK</h2>
+          <p style="color:#94a3b8;font-size:14px;margin-bottom:24px;">Smart Equipment & Asset Management</p>
+          <p style="color:#e2e8f0;font-size:16px;">Hello <strong>${recipientName}</strong>,</p>
+          <p style="color:#94a3b8;font-size:14px;line-height:1.5;">Thank you for registering. Please confirm your email address to activate your account and start using the system.</p>
+          <a href="${activationUrl}" style="background:#10b981;color:#022c22;padding:12px 28px;text-decoration:none;font-weight:bold;font-size:15px;display:inline-block;border-radius:8px;margin:24px 0;">Activate Account</a>
+          <p style="color:#64748b;font-size:12px;">If you did not request this registration, you can safely ignore this email.</p>
+        </div>
+      `
+    })
   });
-});
 
-// Inventory
-app.get('/api/public/inventory', (req, res) => {
-  const db = loadDb();
-  res.json({ success: true, inventory: db.inventory || [] });
-});
-
-// Requests / Loans
-app.get(['/api/public/requests', '/api/requests'], (req, res) => {
-  const { requesterId } = req.query;
-  const db = loadDb();
-  let list = db.requests || [];
-  if (requesterId) {
-    list = list.filter(r => (r.requesterId || '').toLowerCase() === requesterId.trim().toLowerCase());
+  if (!res.ok) {
+    const errorData = await res.json();
+    throw new Error(errorData.message || 'Brevo failed to dispatch activation email');
   }
-  res.json({ success: true, requests: list });
+}
+
+app.get('/', (req, res) => {
+  res.send('SmartTrack API is live and operational.');
 });
 
-app.post(['/api/public/requests', '/api/requests'], (req, res) => {
-  const { itemId, requesterId, requesterName, quantity, purpose } = req.body;
-  const db = loadDb();
-  const item = (db.inventory || []).find(i => i.id === itemId);
-  const qty = parseInt(quantity, 10) || 1;
+// ==========================================
+// AUTHENTICATION & ACTIVATION
+// ==========================================
 
-  if (item && item.available < qty) {
-    return res.status(400).json({ success: false, error: 'Insufficient stock available.' });
+// Register Admin or Borrower
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const {
+      fullName,
+      full_name,
+      staffId,
+      staff_id,
+      email,
+      password,
+      department,
+      role = 'borrower'
+    } = req.body;
+
+    const resolvedName = (fullName || full_name || '').trim();
+    const resolvedStaffId = (staffId || staff_id || '').trim();
+    const cleanEmail = (email || '').trim().toLowerCase();
+    const cleanPassword = (password || '').trim();
+    const resolvedDept = department || (role === 'admin' ? 'Property Custodian' : 'Student');
+
+    if (!cleanEmail || !cleanPassword || !resolvedName) {
+      return res.status(400).json({ error: 'Name, email, and password are required' });
+    }
+
+    if (role === 'admin') {
+      const { data: existing } = await supabase
+        .from('profiles')
+        .select('id, email, staff_id')
+        .or(`email.ilike.${cleanEmail}${resolvedStaffId ? `,staff_id.eq.${resolvedStaffId}` : ''}`)
+        .maybeSingle();
+
+      if (existing) {
+        return res.status(400).json({ error: 'An admin with this email or Staff ID already exists.' });
+      }
+
+      // Insert admin with is_verified: false
+      const { data, error } = await supabase
+        .from('profiles')
+        .insert([{
+          full_name: resolvedName,
+          staff_id: resolvedStaffId || null,
+          email: cleanEmail,
+          password_hash: cleanPassword,
+          department: resolvedDept,
+          role: 'admin',
+          is_verified: false
+        }])
+        .select()
+        .single();
+
+      if (error) throw error;
+
+      // Generate activation token
+      const token = jwt.sign(
+        { id: data.id, role: 'admin' },
+        process.env.JWT_SECRET || 'smarttrack-secret-key',
+        { expiresIn: '1d' }
+      );
+
+      try {
+        await sendActivationEmail(cleanEmail, resolvedName, token, 'admin');
+      } catch (mailErr) {
+        console.error('Mail send error:', mailErr.message);
+      }
+
+      return res.status(201).json({
+        message: 'Registration successful! An activation link has been sent to your email.'
+      });
+
+    } else {
+      // Borrower flow
+      const { data: existing } = await supabase
+        .from('borrowers')
+        .select('id, email, staff_id')
+        .or(`email.ilike.${cleanEmail}${resolvedStaffId ? `,staff_id.eq.${resolvedStaffId}` : ''}`)
+        .maybeSingle();
+
+      if (existing) {
+        return res.status(400).json({ error: 'A borrower with this email or ID is already registered.' });
+      }
+
+      // Insert borrower with is_verified: false
+      const insertPayload = {
+        full_name: resolvedName,
+        email: cleanEmail,
+        password: cleanPassword,
+        department: resolvedDept,
+        is_verified: false
+      };
+      if (resolvedStaffId) insertPayload.staff_id = resolvedStaffId;
+
+      const { data, error } = await supabase
+        .from('borrowers')
+        .insert([insertPayload])
+        .select()
+        .single();
+
+      if (error) throw error;
+
+      // Generate activation token
+      const token = jwt.sign(
+        { id: data.id, role: 'borrower' },
+        process.env.JWT_SECRET || 'smarttrack-secret-key',
+        { expiresIn: '1d' }
+      );
+
+      try {
+        await sendActivationEmail(cleanEmail, resolvedName, token, 'borrower');
+      } catch (mailErr) {
+        console.error('Mail send error:', mailErr.message);
+      }
+
+      return res.status(201).json({
+        message: 'Registration successful! An activation link has been sent to your email.'
+      });
+    }
+  } catch (err) {
+    console.error('Registration handler error:', err);
+    return res.status(500).json({ error: err.message || 'Internal server error' });
   }
-
-  const newReq = {
-    id: 'REQ-' + Date.now().toString(36).toUpperCase(),
-    itemId,
-    itemName: item ? item.name : 'Asset',
-    requesterId,
-    requesterName,
-    quantity: qty,
-    purpose: purpose || 'Academic Class Activity',
-    status: 'Pending',
-    borrowed_at: null,
-    returned_at: null,
-    created_at: new Date().toISOString()
-  };
-
-  if (!Array.isArray(db.requests)) db.requests = [];
-  db.requests.unshift(newReq);
-  saveDb(db);
-  res.status(201).json({ success: true, request: newReq });
 });
 
-// Approval / Status Update Endpoint
-app.post('/api/requests/status', (req, res) => {
-  const { requestId, status } = req.body; // 'Approved' | 'Active' | 'Returned' | 'Rejected'
-  const db = loadDb();
-  const request = (db.requests || []).find(r => r.id === requestId);
+// Email Activation Link Handler
+app.get('/api/auth/activate', async (req, res) => {
+  try {
+    const { token, role } = req.query;
+    if (!token) return res.status(400).send('Invalid or missing activation token.');
 
-  if (!request) {
-    return res.status(404).json({ success: false, error: 'Request not found.' });
+    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'smarttrack-secret-key');
+    const table = role === 'admin' ? 'profiles' : 'borrowers';
+
+    const { error } = await supabase
+      .from(table)
+      .update({ is_verified: true })
+      .eq('id', decoded.id);
+
+    if (error) throw error;
+
+    res.send(`
+      <div style="background:#090d16;color:#ffffff;padding:40px;text-align:center;font-family:sans-serif;height:100vh;">
+        <h1 style="color:#10b981;">Account Activated!</h1>
+        <p style="color:#cbd5e1;font-size:16px;">Your account has been successfully verified. You can now return to the app or admin workstation and sign in.</p>
+      </div>
+    `);
+  } catch (err) {
+    res.status(400).send(`
+      <div style="background:#090d16;color:#ffffff;padding:40px;text-align:center;font-family:sans-serif;height:100vh;">
+        <h1 style="color:#ef4444;">Activation Failed</h1>
+        <p style="color:#cbd5e1;">The activation link is invalid or has expired.</p>
+      </div>
+    `);
   }
+});
 
-  const item = (db.inventory || []).find(i => i.id === request.itemId);
+// Login (Enforces is_verified check)
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, identifier, staff_id, staffId, password } = req.body;
+    const loginIdent = (email || identifier || staff_id || staffId || '').trim().toLowerCase();
+    const cleanPassword = (password || '').trim();
 
-  if (status === 'Approved' || status === 'Active') {
-    if (request.status !== 'Approved' && request.status !== 'Active') {
-      if (item && item.available >= request.quantity) {
-        item.available -= request.quantity;
+    if (!loginIdent || !cleanPassword) {
+      return res.status(400).json({ error: 'Email/ID and password are required' });
+    }
+
+    // 1. Check profiles (Admin)
+    const { data: adminUser } = await supabase
+      .from('profiles')
+      .select('*')
+      .or(`email.ilike.${loginIdent},staff_id.ilike.${loginIdent}`)
+      .maybeSingle();
+
+    if (adminUser) {
+      const storedHash = adminUser.password_hash || '';
+      let isValid = cleanPassword === storedHash;
+      if (!isValid && storedHash.startsWith('$2')) {
+        isValid = await bcrypt.compare(cleanPassword, storedHash);
+      }
+
+      if (isValid) {
+        if (!adminUser.is_verified) {
+          return res.status(403).json({
+            error: 'Account not verified. Please check your email to activate your account.'
+          });
+        }
+
+        const token = jwt.sign(
+          { id: adminUser.id, role: adminUser.role || 'admin', email: adminUser.email },
+          process.env.JWT_SECRET || 'smarttrack-secret-key',
+          { expiresIn: '7d' }
+        );
+        return res.json({
+          message: 'Admin login successful',
+          token,
+          user: adminUser,
+          profile: adminUser
+        });
       }
     }
-    request.borrowed_at = new Date().toISOString();
-  } else if (status === 'Returned') {
-    if (request.status === 'Approved' || request.status === 'Active') {
-      if (item) {
-        item.available = Math.min(item.total, item.available + request.quantity);
+
+    // 2. Check borrowers (Student / Faculty)
+    const { data: borrowerUser } = await supabase
+      .from('borrowers')
+      .select('*')
+      .or(`email.ilike.${loginIdent},staff_id.ilike.${loginIdent}`)
+      .maybeSingle();
+
+    if (borrowerUser) {
+      const storedPass = borrowerUser.password || '';
+      let isValid = cleanPassword === storedPass;
+      if (!isValid && storedPass.startsWith('$2')) {
+        isValid = await bcrypt.compare(cleanPassword, storedPass);
+      }
+
+      if (isValid) {
+        if (!borrowerUser.is_verified) {
+          return res.status(403).json({
+            error: 'Account not verified. Please check your email to activate your account.'
+          });
+        }
+
+        const token = jwt.sign(
+          { id: borrowerUser.id, role: 'borrower', email: borrowerUser.email },
+          process.env.JWT_SECRET || 'smarttrack-secret-key',
+          { expiresIn: '7d' }
+        );
+        return res.json({
+          message: 'Borrower login successful',
+          token,
+          user: borrowerUser,
+          profile: borrowerUser
+        });
       }
     }
-    request.returned_at = new Date().toISOString();
-  }
 
-  request.status = status;
-  saveDb(db);
-  res.json({ success: true, request });
+    return res.status(401).json({ error: 'Invalid credentials. Please verify your email/ID and password.' });
+  } catch (err) {
+    console.error('Login error:', err);
+    res.status(500).json({ error: err.message || 'Internal server error' });
+  }
 });
 
-app.listen(PORT, '0.0.0.0', () => console.log(`SmartTrack API live on port ${PORT}`));
+// ==========================================
+// CATALOG & RESTOCK (items table)
+// ==========================================
+app.get('/api/catalog', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('items')
+      .select('id,sku,name,category,unit,total_quantity,available_quantity')
+      .order('name');
+    if (error) throw error;
+    res.json(data || []);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/catalog', async (req, res) => {
+  try {
+    const { sku, name, category, quantity } = req.body;
+    const qty = parseInt(quantity, 10) || 1;
+    const cleanSku = (sku || '').trim();
+
+    const { data: existing, error: lookupError } = await supabase
+      .from('items')
+      .select('id,name,category,total_quantity,available_quantity')
+      .eq('sku', cleanSku)
+      .maybeSingle();
+
+    if (lookupError) throw lookupError;
+
+    if (existing) {
+      const { data, error } = await supabase
+        .from('items')
+        .update({
+          name: (name || existing.name || '').trim(),
+          category: category || existing.category || 'Equipment',
+          total_quantity: Number(existing.total_quantity || 0) + qty,
+          available_quantity: Number(existing.available_quantity || 0) + qty,
+          updated_at: new Date().toISOString()
+        })
+        .eq('id', existing.id)
+        .select('id,sku,name,category,total_quantity,available_quantity')
+        .single();
+
+      if (error) throw error;
+      return res.json(data);
+    } else {
+      const { data, error } = await supabase
+        .from('items')
+        .insert([{
+          sku: cleanSku,
+          name: (name || '').trim(),
+          category: category || 'Equipment',
+          total_quantity: qty,
+          available_quantity: qty
+        }])
+        .select('id,sku,name,category,total_quantity,available_quantity')
+        .single();
+
+      if (error) throw error;
+      return res.status(201).json(data);
+    }
+  } catch (err) {
+    console.error('Restock API error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// REQUISITION ROUTES
+// ==========================================
+app.post('/api/requisitions', async (req, res) => {
+  try {
+    const bId = req.body.borrower_id || req.body.borrowerId || null;
+    const bName = req.body.borrower_name || req.body.borrowerName || 'Borrower';
+    const iId = req.body.item_id || req.body.itemId || null;
+    const iName = req.body.item_name || req.body.itemName || req.body.equipmentName || 'Equipment Item';
+    const qty = parseInt(req.body.quantity, 10) || 1;
+
+    const { data, error } = await supabase
+      .from('requisitions')
+      .insert([{
+        borrower_id: bId,
+        borrower_name: bName,
+        item_id: iId,
+        item_name: iName,
+        quantity: qty,
+        status: 'pending',
+        requested_at: new Date().toISOString()
+      }])
+      .select()
+      .single();
+
+    if (error) throw error;
+    res.status(201).json(data);
+  } catch (err) {
+    console.error('Requisition error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/requisitions', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('requisitions')
+      .select('*')
+      .order('requested_at', { ascending: false });
+    if (error) throw error;
+    res.json(data || []);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/requisitions/:id/status', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+
+    const updatePayload = { status: status.toLowerCase() };
+    if (status.toLowerCase() === 'approved' || status.toLowerCase() === 'claimed') {
+      updatePayload.dispatched_at = new Date().toISOString();
+    } else if (status.toLowerCase() === 'returned') {
+      updatePayload.returned_at = new Date().toISOString();
+    }
+
+    const { data, error } = await supabase
+      .from('requisitions')
+      .update(updatePayload)
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (error) throw error;
+    return res.json(data || {});
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, () => console.log(`SmartTrack Server active on port ${PORT}`));
+
