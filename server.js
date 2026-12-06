@@ -1,9 +1,13 @@
+import dns from 'dns';
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { createClient } from '@supabase/supabase-js';
+
+// Prevent IPv6 DNS resolution delays when connecting to Supabase
+dns.setDefaultResultOrder('ipv4first');
 
 dotenv.config();
 
@@ -15,15 +19,47 @@ app.use(cors({
   allowedHeaders: ['Origin', 'X-Requested-With', 'Content-Type', 'Accept', 'Authorization']
 }));
 
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
+// ==========================================
+// IN-MEMORY FAST CACHE (30-Second TTL)
+// ==========================================
+const apiCache = new Map();
+const CACHE_TTL_MS = 30 * 1000;
+
+function getCached(key) {
+  const entry = apiCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    apiCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function setCached(key, data) {
+  apiCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+function invalidateCache(prefix) {
+  for (const key of apiCache.keys()) {
+    if (key.startsWith(prefix)) apiCache.delete(key);
+  }
+}
+
+// ==========================================
+// HEALTH CHECK & SUPABASE CLIENT
+// ==========================================
 app.get('/health', (req, res) => {
-  res.status(200).json({ status: 'ok', timestamp: Date.now() });
+  res.status(200).json({ status: 'ok', uptime: Math.round(process.uptime()), timestamp: Date.now() });
 });
 
 const supabase = createClient(
   process.env.SUPABASE_URL || '',
-  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || ''
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '',
+  {
+    auth: { persistSession: false, autoRefreshToken: false }
+  }
 );
 
 // Email dispatch via Brevo REST API
@@ -34,7 +70,7 @@ async function sendActivationEmail(recipientEmail, recipientName, token, role) {
     return;
   }
 
-  const backendUrl = process.env.APP_URL || 'https://smarttrack-backendd.onrender.com';
+  const backendUrl = process.env.APP_URL || 'https://smarttrack-backend-v614.onrender.com';
   const activationUrl = `${backendUrl}/api/auth/activate?token=${token}&role=${role}`;
   const senderEmail = process.env.SENDER_EMAIL || 'dirkshaned@gmail.com';
 
@@ -111,7 +147,6 @@ app.post('/api/auth/register', async (req, res) => {
         return res.status(400).json({ error: 'An admin with this email or Staff ID already exists.' });
       }
 
-      // Insert admin with is_verified: false
       const { data, error } = await supabase
         .from('profiles')
         .insert([{
@@ -123,30 +158,27 @@ app.post('/api/auth/register', async (req, res) => {
           role: 'admin',
           is_verified: false
         }])
-        .select()
+        .select('id')
         .single();
 
       if (error) throw error;
 
-      // Generate activation token
       const token = jwt.sign(
         { id: data.id, role: 'admin' },
         process.env.JWT_SECRET || 'smarttrack-secret-key',
         { expiresIn: '1d' }
       );
 
-      try {
-        await sendActivationEmail(cleanEmail, resolvedName, token, 'admin');
-      } catch (mailErr) {
-        console.error('Mail send error:', mailErr.message);
-      }
+      // Fire email dispatch without blocking response delay
+      sendActivationEmail(cleanEmail, resolvedName, token, 'admin').catch(err =>
+        console.error('Mail send error:', err.message)
+      );
 
       return res.status(201).json({
         message: 'Registration successful! An activation link has been sent to your email.'
       });
 
     } else {
-      // Borrower flow
       const { data: existing } = await supabase
         .from('borrowers')
         .select('id, email, staff_id')
@@ -157,7 +189,6 @@ app.post('/api/auth/register', async (req, res) => {
         return res.status(400).json({ error: 'A borrower with this email or ID is already registered.' });
       }
 
-      // Insert borrower with is_verified: false
       const insertPayload = {
         full_name: resolvedName,
         email: cleanEmail,
@@ -170,23 +201,20 @@ app.post('/api/auth/register', async (req, res) => {
       const { data, error } = await supabase
         .from('borrowers')
         .insert([insertPayload])
-        .select()
+        .select('id')
         .single();
 
       if (error) throw error;
 
-      // Generate activation token
       const token = jwt.sign(
         { id: data.id, role: 'borrower' },
         process.env.JWT_SECRET || 'smarttrack-secret-key',
         { expiresIn: '1d' }
       );
 
-      try {
-        await sendActivationEmail(cleanEmail, resolvedName, token, 'borrower');
-      } catch (mailErr) {
-        console.error('Mail send error:', mailErr.message);
-      }
+      sendActivationEmail(cleanEmail, resolvedName, token, 'borrower').catch(err =>
+        console.error('Mail send error:', err.message)
+      );
 
       return res.status(201).json({
         message: 'Registration successful! An activation link has been sent to your email.'
@@ -230,7 +258,7 @@ app.get('/api/auth/activate', async (req, res) => {
   }
 });
 
-// Login (Enforces is_verified check)
+// Login (Parallel lookup across profiles and borrowers)
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, identifier, staff_id, staffId, password } = req.body;
@@ -241,13 +269,21 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(400).json({ error: 'Email/ID and password are required' });
     }
 
-    // 1. Check profiles (Admin)
-    const { data: adminUser } = await supabase
-      .from('profiles')
-      .select('*')
-      .or(`email.ilike.${loginIdent},staff_id.ilike.${loginIdent}`)
-      .maybeSingle();
+    // Query both tables in parallel for 2x faster sign-in
+    const [adminResult, borrowerResult] = await Promise.all([
+      supabase
+        .from('profiles')
+        .select('id, full_name, staff_id, email, password_hash, department, role, is_verified')
+        .or(`email.ilike.${loginIdent},staff_id.ilike.${loginIdent}`)
+        .maybeSingle(),
+      supabase
+        .from('borrowers')
+        .select('id, full_name, staff_id, email, password, department, is_verified')
+        .or(`email.ilike.${loginIdent},staff_id.ilike.${loginIdent}`)
+        .maybeSingle()
+    ]);
 
+    const adminUser = adminResult.data;
     if (adminUser) {
       const storedHash = adminUser.password_hash || '';
       let isValid = cleanPassword === storedHash;
@@ -262,6 +298,9 @@ app.post('/api/auth/login', async (req, res) => {
           });
         }
 
+        const safeAdmin = { ...adminUser };
+        delete safeAdmin.password_hash;
+
         const token = jwt.sign(
           { id: adminUser.id, role: adminUser.role || 'admin', email: adminUser.email },
           process.env.JWT_SECRET || 'smarttrack-secret-key',
@@ -270,19 +309,13 @@ app.post('/api/auth/login', async (req, res) => {
         return res.json({
           message: 'Admin login successful',
           token,
-          user: adminUser,
-          profile: adminUser
+          user: safeAdmin,
+          profile: safeAdmin
         });
       }
     }
 
-    // 2. Check borrowers (Student / Faculty)
-    const { data: borrowerUser } = await supabase
-      .from('borrowers')
-      .select('*')
-      .or(`email.ilike.${loginIdent},staff_id.ilike.${loginIdent}`)
-      .maybeSingle();
-
+    const borrowerUser = borrowerResult.data;
     if (borrowerUser) {
       const storedPass = borrowerUser.password || '';
       let isValid = cleanPassword === storedPass;
@@ -297,6 +330,9 @@ app.post('/api/auth/login', async (req, res) => {
           });
         }
 
+        const safeBorrower = { ...borrowerUser };
+        delete safeBorrower.password;
+
         const token = jwt.sign(
           { id: borrowerUser.id, role: 'borrower', email: borrowerUser.email },
           process.env.JWT_SECRET || 'smarttrack-secret-key',
@@ -305,8 +341,8 @@ app.post('/api/auth/login', async (req, res) => {
         return res.json({
           message: 'Borrower login successful',
           token,
-          user: borrowerUser,
-          profile: borrowerUser
+          user: safeBorrower,
+          profile: safeBorrower
         });
       }
     }
@@ -319,16 +355,26 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 // ==========================================
-// CATALOG & RESTOCK (items table)
+// CATALOG & RESTOCK (items table + RAM Cache)
 // ==========================================
 app.get('/api/catalog', async (req, res) => {
   try {
+    const cached = getCached('catalog_all');
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.json(cached);
+    }
+
     const { data, error } = await supabase
       .from('items')
       .select('id,sku,name,category,unit,total_quantity,available_quantity')
       .order('name');
     if (error) throw error;
-    res.json(data || []);
+
+    const payload = data || [];
+    setCached('catalog_all', payload);
+    res.setHeader('X-Cache', 'MISS');
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -363,6 +409,7 @@ app.post('/api/catalog', async (req, res) => {
         .single();
 
       if (error) throw error;
+      invalidateCache('catalog');
       return res.json(data);
     } else {
       const { data, error } = await supabase
@@ -378,6 +425,7 @@ app.post('/api/catalog', async (req, res) => {
         .single();
 
       if (error) throw error;
+      invalidateCache('catalog');
       return res.status(201).json(data);
     }
   } catch (err) {
@@ -387,7 +435,7 @@ app.post('/api/catalog', async (req, res) => {
 });
 
 // ==========================================
-// REQUISITION ROUTES
+// REQUISITION ROUTES (RAM Cache + Auto-Invalidate)
 // ==========================================
 app.post('/api/requisitions', async (req, res) => {
   try {
@@ -412,6 +460,7 @@ app.post('/api/requisitions', async (req, res) => {
       .single();
 
     if (error) throw error;
+    invalidateCache('requisitions');
     res.status(201).json(data);
   } catch (err) {
     console.error('Requisition error:', err);
@@ -421,12 +470,23 @@ app.post('/api/requisitions', async (req, res) => {
 
 app.get('/api/requisitions', async (req, res) => {
   try {
+    const cached = getCached('requisitions_all');
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.json(cached);
+    }
+
     const { data, error } = await supabase
       .from('requisitions')
       .select('*')
-      .order('requested_at', { ascending: false });
+      .order('requested_at', { ascending: false })
+      .limit(300);
     if (error) throw error;
-    res.json(data || []);
+
+    const payload = data || [];
+    setCached('requisitions_all', payload);
+    res.setHeader('X-Cache', 'MISS');
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -452,6 +512,8 @@ app.patch('/api/requisitions/:id/status', async (req, res) => {
       .single();
 
     if (error) throw error;
+    invalidateCache('requisitions');
+    invalidateCache('catalog');
     return res.json(data || {});
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -459,5 +521,14 @@ app.patch('/api/requisitions/:id/status', async (req, res) => {
 });
 
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`SmartTrack Server active on port ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`SmartTrack Server active on port ${PORT}`);
 
+  // Keep-alive self-ping every 10 minutes in production to prevent Render 15-min cold starts
+  const renderUrl = process.env.RENDER_EXTERNAL_URL || 'https://smarttrack-backend-v614.onrender.com';
+  if (process.env.NODE_ENV === 'production' || process.env.RENDER) {
+    setInterval(() => {
+      fetch(`${renderUrl}/health`).catch(() => {});
+    }, 10 * 60 * 1000);
+  }
+});
