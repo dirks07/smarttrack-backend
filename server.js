@@ -363,7 +363,14 @@ app.get('/api/catalog', async (req, res) => {
 
 app.post('/api/catalog', async (req, res) => {
   try {
-    const { sku, name, category, location, destination, records_only, quantity, total_quantity, available_quantity } = req.body;
+    const { mode, id, origSku, sku, name, category, location, destination, records_only, quantity, total_quantity, available_quantity } = req.body;
+    if (mode === 'edit') {
+      return handleUpdateCatalogItem({
+        params: { id: String(id || origSku || sku || '') },
+        body: req.body
+      }, res);
+    }
+
     const qty = parseInt(quantity ?? total_quantity, 10) || 1;
     const cleanSku = (sku || '').trim();
 
