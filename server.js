@@ -429,72 +429,69 @@ app.post('/api/catalog', async (req, res) => {
 async function handleUpdateCatalogItem(req, res) {
   try {
     const { id } = req.params;
-    const {
-      origSku,
-      sku,
-      name,
-      category,
-      location,
-      destination,
-      records_only,
-      total_quantity,
-      available_quantity
-    } = req.body;
+    const { origSku, sku, name, category, location, total_quantity, available_quantity } = req.body || {};
+    const updatePayload = {};
+    if (sku !== undefined) updatePayload.sku = sku;
+    if (name !== undefined) updatePayload.name = name;
+    if (category !== undefined) updatePayload.category = category;
+    if (location !== undefined) updatePayload.location = location;
+    for (const [field, value] of Object.entries({ total_quantity, available_quantity })) {
+      if (value === undefined) continue;
+      const quantity = Number(value);
+      if (!Number.isInteger(quantity) || quantity < 0) {
+        return res.status(400).json({ error: `${field} must be a non-negative integer.` });
+      }
+      updatePayload[field] = quantity;
+    }
 
-    let existing;
-    let lookupError;
-    const idLookup = await supabase
-      .from('items')
-      .select('id')
-      .eq('id', id)
-      .maybeSingle();
-    existing = idLookup.data;
-    lookupError = idLookup.error;
+    if (Object.keys(updatePayload).length === 0) {
+      return res.status(400).json({ error: 'At least one catalog field must be provided.' });
+    }
+
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    let existing = null;
+    if (uuidPattern.test(id)) {
+      const { data, error } = await supabase
+        .from('items')
+        .select('id')
+        .eq('id', id)
+        .maybeSingle();
+      if (error) throw error;
+      existing = data;
+    }
 
     if (!existing) {
       const skuCandidates = [...new Set([id, origSku].filter(Boolean).map(value => String(value).trim()))];
       for (const skuCandidate of skuCandidates) {
-        const skuLookup = await supabase
+        const { data, error } = await supabase
           .from('items')
           .select('id')
           .eq('sku', skuCandidate)
           .maybeSingle();
-        if (skuLookup.error) {
-          if (!lookupError) lookupError = skuLookup.error;
-          continue;
-        }
-        if (skuLookup.data) {
-          existing = skuLookup.data;
+        if (error) throw error;
+        if (data) {
+          existing = data;
           break;
         }
       }
     }
 
     if (!existing) {
-      if (lookupError) throw lookupError;
-      return res.status(404).json({ error: `Catalog item "${id}" was not found.` });
+      return res.status(400).json({ error: `Catalog item "${id}" was not found.` });
     }
-
-    const updatePayload = { updated_at: new Date().toISOString() };
-    if (sku !== undefined) updatePayload.sku = String(sku).trim();
-    if (name !== undefined) updatePayload.name = String(name).trim();
-    if (category !== undefined) updatePayload.category = category;
-    if (location !== undefined) updatePayload.location = location;
-    if (destination !== undefined) updatePayload.destination = destination;
-    if (records_only !== undefined) updatePayload.records_only = Boolean(records_only);
-    if (total_quantity !== undefined) updatePayload.total_quantity = Math.max(0, parseInt(total_quantity, 10) || 0);
-    if (available_quantity !== undefined) updatePayload.available_quantity = Math.max(0, parseInt(available_quantity, 10) || 0);
 
     const { data, error } = await supabase
       .from('items')
       .update(updatePayload)
       .eq('id', existing.id)
-      .select('*')
-      .single();
+      .select('*');
 
     if (error) throw error;
+    if (!data || !data[0]) {
+      return res.status(400).json({ error: `Catalog item "${id}" was not updated.` });
+    }
     invalidateCache('catalog');
-    return res.status(200).json({ success: true, item: data });
+    return res.status(200).json({ success: true, item: data[0] });
   } catch (err) {
     console.error('Update catalog item error:', err);
     return res.status(500).json({ error: err.message });
