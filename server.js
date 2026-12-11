@@ -70,7 +70,7 @@ async function sendActivationEmail(recipientEmail, recipientName, token, role) {
     return;
   }
 
-  const backendUrl = process.env.APP_URL || 'https://smarttrack-backend-v614.onrender.com';
+  const backendUrl = process.env.APP_URL || 'https://smarttrack-backend-v6l4.onrender.com';
   const activationUrl = `${backendUrl}/api/auth/activate?token=${token}&role=${role}`;
   const senderEmail = process.env.SENDER_EMAIL || 'dirkshaned@gmail.com';
 
