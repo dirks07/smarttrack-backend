@@ -4,11 +4,10 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import nodemailer from 'nodemailer';
 import { createClient } from '@supabase/supabase-js';
 
-// Prevent IPv6 DNS resolution delays when connecting to Supabase
 dns.setDefaultResultOrder('ipv4first');
-
 dotenv.config();
 
 const app = express();
@@ -22,10 +21,10 @@ app.use(cors({
 app.use(express.json({ limit: '5mb' }));
 
 // ==========================================
-// IN-MEMORY FAST CACHE (30-Second TTL)
+// IN-MEMORY FAST CACHE (15-Second TTL)
 // ==========================================
 const apiCache = new Map();
-const CACHE_TTL_MS = 30 * 1000;
+const CACHE_TTL_MS = 15 * 1000;
 
 function getCached(key) {
   const entry = apiCache.get(key);
@@ -56,52 +55,51 @@ app.get('/health', (req, res) => {
 
 const supabase = createClient(
   process.env.SUPABASE_URL || '',
-  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '',
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY || '',
   {
     auth: { persistSession: false, autoRefreshToken: false }
   }
 );
 
-// Email dispatch via Brevo REST API
+// ==========================================
+// GMAIL SMTP ACTIVATION EMAIL DISPATCH
+// ==========================================
+const gmailUser = process.env.GMAIL_USER || process.env.SMTP_USER || 'dirkshaned@gmail.com';
+const gmailPass = process.env.GMAIL_APP_PASS || process.env.GMAIL_PASS || process.env.SMTP_PASS || '';
+
+const mailTransporter = nodemailer.createTransport({
+  host: 'smtp.gmail.com',
+  port: 465,
+  secure: true,
+  auth: {
+    user: gmailUser,
+    pass: gmailPass
+  }
+});
+
 async function sendActivationEmail(recipientEmail, recipientName, token, role) {
-  const apiKey = process.env.BREVO_API_KEY;
-  if (!apiKey) {
-    console.warn('BREVO_API_KEY is not defined. Email dispatch skipped.');
-    return;
+  if (!gmailUser || !gmailPass) {
+    throw new Error('GMAIL_USER or GMAIL_APP_PASS is missing in server environment.');
   }
 
-  const backendUrl = process.env.APP_URL || 'https://smarttrack-backend-v614.onrender.com';
-  const activationUrl = `${backendUrl}/api/auth/activate?token=${token}&role=${role}`;
-  const senderEmail = process.env.SENDER_EMAIL || 'dirkshaned@gmail.com';
+  const backendUrl = (process.env.RENDER_BASE_URL || process.env.APP_URL || 'https://smarttrack-backend-v614.onrender.com').replace(/\/$/, '');
+  const activationUrl = `${backendUrl}/api/auth/activate?token=${encodeURIComponent(token)}&role=${encodeURIComponent(role)}`;
 
-  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
-    method: 'POST',
-    headers: {
-      'accept': 'application/json',
-      'api-key': apiKey,
-      'content-type': 'application/json'
-    },
-    body: JSON.stringify({
-      sender: { name: 'CDM SmartTrack', email: senderEmail },
-      to: [{ email: recipientEmail, name: recipientName }],
-      subject: 'Activate Your CDM SmartTrack Account',
-      htmlContent: `
-        <div style="background:#090d16;color:#ffffff;padding:32px;text-align:center;font-family:sans-serif;border-radius:12px;max-width:500px;margin:auto;">
-          <h2 style="color:#10b981;letter-spacing:1px;margin-bottom:12px;">CDM SMARTTRACK</h2>
-          <p style="color:#94a3b8;font-size:14px;margin-bottom:24px;">Smart Equipment & Asset Management</p>
-          <p style="color:#e2e8f0;font-size:16px;">Hello <strong>${recipientName}</strong>,</p>
-          <p style="color:#94a3b8;font-size:14px;line-height:1.5;">Thank you for registering. Please confirm your email address to activate your account and start using the system.</p>
-          <a href="${activationUrl}" style="background:#10b981;color:#022c22;padding:12px 28px;text-decoration:none;font-weight:bold;font-size:15px;display:inline-block;border-radius:8px;margin:24px 0;">Activate Account</a>
-          <p style="color:#64748b;font-size:12px;">If you did not request this registration, you can safely ignore this email.</p>
-        </div>
-      `
-    })
+  await mailTransporter.sendMail({
+    from: `"CDM SmartTrack" <${gmailUser}>`,
+    to: recipientEmail,
+    subject: 'Activate Your CDM SmartTrack Account',
+    html: `
+      <div style="background:#090d16;color:#ffffff;padding:32px;text-align:center;font-family:sans-serif;border-radius:12px;max-width:500px;margin:auto;">
+        <h2 style="color:#10b981;letter-spacing:1px;margin-bottom:12px;">CDM SMARTTRACK</h2>
+        <p style="color:#94a3b8;font-size:14px;margin-bottom:24px;">Smart Equipment &amp; Asset Management</p>
+        <p style="color:#e2e8f0;font-size:16px;">Hello <strong>${recipientName}</strong>,</p>
+        <p style="color:#94a3b8;font-size:14px;line-height:1.5;">Thank you for registering. Please confirm your email address to activate your account and start using the system.</p>
+        <a href="${activationUrl}" style="background:#10b981;color:#022c22;padding:12px 28px;text-decoration:none;font-weight:bold;font-size:15px;display:inline-block;border-radius:8px;margin:24px 0;">Activate Account</a>
+        <p style="color:#64748b;font-size:12px;word-break:break-all;">Or copy this link: ${activationUrl}</p>
+      </div>
+    `
   });
-
-  if (!res.ok) {
-    const errorData = await res.json();
-    throw new Error(errorData.message || 'Brevo failed to dispatch activation email');
-  }
 }
 
 app.get('/', (req, res) => {
@@ -111,8 +109,6 @@ app.get('/', (req, res) => {
 // ==========================================
 // AUTHENTICATION & ACTIVATION
 // ==========================================
-
-// Register Admin or Borrower
 app.post('/api/auth/register', async (req, res) => {
   try {
     const {
@@ -169,15 +165,11 @@ app.post('/api/auth/register', async (req, res) => {
         { expiresIn: '1d' }
       );
 
-      // Fire email dispatch without blocking response delay
-      sendActivationEmail(cleanEmail, resolvedName, token, 'admin').catch(err =>
-        console.error('Mail send error:', err.message)
-      );
+      await sendActivationEmail(cleanEmail, resolvedName, token, 'admin');
 
       return res.status(201).json({
-        message: 'Registration successful! An activation link has been sent to your email.'
+        message: 'Registration successful! An activation link has been sent to your Gmail.'
       });
-
     } else {
       const { data: existing } = await supabase
         .from('borrowers')
@@ -212,12 +204,10 @@ app.post('/api/auth/register', async (req, res) => {
         { expiresIn: '1d' }
       );
 
-      sendActivationEmail(cleanEmail, resolvedName, token, 'borrower').catch(err =>
-        console.error('Mail send error:', err.message)
-      );
+      await sendActivationEmail(cleanEmail, resolvedName, token, 'borrower');
 
       return res.status(201).json({
-        message: 'Registration successful! An activation link has been sent to your email.'
+        message: 'Registration successful! An activation link has been sent to your Gmail.'
       });
     }
   } catch (err) {
@@ -226,14 +216,14 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
-// Email Activation Link Handler
 app.get('/api/auth/activate', async (req, res) => {
   try {
     const { token, role } = req.query;
     if (!token) return res.status(400).send('Invalid or missing activation token.');
 
     const decoded = jwt.verify(token, process.env.JWT_SECRET || 'smarttrack-secret-key');
-    const table = role === 'admin' ? 'profiles' : 'borrowers';
+    const targetRole = role || decoded.role;
+    const table = targetRole === 'admin' ? 'profiles' : 'borrowers';
 
     const { error } = await supabase
       .from(table)
@@ -258,7 +248,6 @@ app.get('/api/auth/activate', async (req, res) => {
   }
 });
 
-// Login (Parallel lookup across profiles and borrowers)
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, identifier, staff_id, staffId, password } = req.body;
@@ -269,7 +258,6 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(400).json({ error: 'Email/ID and password are required' });
     }
 
-    // Query both tables in parallel for 2x faster sign-in
     const [adminResult, borrowerResult] = await Promise.all([
       supabase
         .from('profiles')
@@ -294,7 +282,7 @@ app.post('/api/auth/login', async (req, res) => {
       if (isValid) {
         if (!adminUser.is_verified) {
           return res.status(403).json({
-            error: 'Account not verified. Please check your email to activate your account.'
+            error: 'Account not verified. Please check your Gmail to activate your account.'
           });
         }
 
@@ -326,7 +314,7 @@ app.post('/api/auth/login', async (req, res) => {
       if (isValid) {
         if (!borrowerUser.is_verified) {
           return res.status(403).json({
-            error: 'Account not verified. Please check your email to activate your account.'
+            error: 'Account not verified. Please check your Gmail to activate your account.'
           });
         }
 
@@ -355,10 +343,14 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 // ==========================================
-// CATALOG & RESTOCK (items table + RAM Cache)
+// CATALOG CRUD (GET, POST, PUT, PATCH, DELETE)
 // ==========================================
 app.get('/api/catalog', async (req, res) => {
   try {
+    if (req.query.fresh === '1') {
+      invalidateCache('catalog');
+    }
+
     const cached = getCached('catalog_all');
     if (cached) {
       res.setHeader('X-Cache', 'HIT');
@@ -367,7 +359,7 @@ app.get('/api/catalog', async (req, res) => {
 
     const { data, error } = await supabase
       .from('items')
-      .select('id,sku,name,category,unit,total_quantity,available_quantity')
+      .select('*')
       .order('name');
     if (error) throw error;
 
@@ -382,46 +374,56 @@ app.get('/api/catalog', async (req, res) => {
 
 app.post('/api/catalog', async (req, res) => {
   try {
-    const { sku, name, category, quantity } = req.body;
-    const qty = parseInt(quantity, 10) || 1;
+    const { sku, name, category, location, destination, records_only, quantity, total_quantity, available_quantity } = req.body;
+    const qty = parseInt(quantity ?? total_quantity, 10) || 1;
     const cleanSku = (sku || '').trim();
 
     const { data: existing, error: lookupError } = await supabase
       .from('items')
-      .select('id,name,category,total_quantity,available_quantity')
+      .select('*')
       .eq('sku', cleanSku)
       .maybeSingle();
 
     if (lookupError) throw lookupError;
 
     if (existing) {
+      const updateFields = {
+        name: (name || existing.name || '').trim(),
+        category: category || existing.category || 'Equipment',
+        total_quantity: Number(existing.total_quantity || 0) + qty,
+        available_quantity: Number(existing.available_quantity || 0) + qty,
+        updated_at: new Date().toISOString()
+      };
+      if (location !== undefined) updateFields.location = location;
+      if (destination !== undefined) updateFields.destination = destination;
+      if (records_only !== undefined) updateFields.records_only = records_only;
+
       const { data, error } = await supabase
         .from('items')
-        .update({
-          name: (name || existing.name || '').trim(),
-          category: category || existing.category || 'Equipment',
-          total_quantity: Number(existing.total_quantity || 0) + qty,
-          available_quantity: Number(existing.available_quantity || 0) + qty,
-          updated_at: new Date().toISOString()
-        })
+        .update(updateFields)
         .eq('id', existing.id)
-        .select('id,sku,name,category,total_quantity,available_quantity')
+        .select('*')
         .single();
 
       if (error) throw error;
       invalidateCache('catalog');
       return res.json(data);
     } else {
+      const insertFields = {
+        sku: cleanSku,
+        name: (name || '').trim(),
+        category: category || 'Equipment',
+        total_quantity: qty,
+        available_quantity: available_quantity !== undefined ? parseInt(available_quantity, 10) : qty
+      };
+      if (location !== undefined) insertFields.location = location;
+      if (destination !== undefined) insertFields.destination = destination;
+      if (records_only !== undefined) insertFields.records_only = records_only;
+
       const { data, error } = await supabase
         .from('items')
-        .insert([{
-          sku: cleanSku,
-          name: (name || '').trim(),
-          category: category || 'Equipment',
-          total_quantity: qty,
-          available_quantity: qty
-        }])
-        .select('id,sku,name,category,total_quantity,available_quantity')
+        .insert([insertFields])
+        .select('*')
         .single();
 
       if (error) throw error;
@@ -434,8 +436,70 @@ app.post('/api/catalog', async (req, res) => {
   }
 });
 
+// Edit Item Details (Supports both PUT and PATCH)
+async function handleUpdateCatalogItem(req, res) {
+  try {
+    const { id } = req.params;
+    const {
+      sku,
+      name,
+      category,
+      location,
+      destination,
+      records_only,
+      total_quantity,
+      available_quantity
+    } = req.body;
+
+    const updatePayload = { updated_at: new Date().toISOString() };
+    if (sku !== undefined) updatePayload.sku = String(sku).trim();
+    if (name !== undefined) updatePayload.name = String(name).trim();
+    if (category !== undefined) updatePayload.category = category;
+    if (location !== undefined) updatePayload.location = location;
+    if (destination !== undefined) updatePayload.destination = destination;
+    if (records_only !== undefined) updatePayload.records_only = Boolean(records_only);
+    if (total_quantity !== undefined) updatePayload.total_quantity = Math.max(0, parseInt(total_quantity, 10) || 0);
+    if (available_quantity !== undefined) updatePayload.available_quantity = Math.max(0, parseInt(available_quantity, 10) || 0);
+
+    const { data, error } = await supabase
+      .from('items')
+      .update(updatePayload)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error) throw error;
+    invalidateCache('catalog');
+    return res.json(data);
+  } catch (err) {
+    console.error('Update catalog item error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+}
+
+app.put('/api/catalog/:id', handleUpdateCatalogItem);
+app.patch('/api/catalog/:id', handleUpdateCatalogItem);
+
+app.delete('/api/catalog/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { error } = await supabase.from('items').delete().eq('id', id);
+    if (error) throw error;
+    invalidateCache('catalog');
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Explicit cache flush endpoint if frontend writes directly to Supabase
+app.post('/api/catalog/invalidate', (req, res) => {
+  invalidateCache('catalog');
+  res.json({ cleared: true });
+});
+
 // ==========================================
-// REQUISITION ROUTES (RAM Cache + Auto-Invalidate)
+// REQUISITIONS & REAL-TIME STOCK SYNC
 // ==========================================
 app.post('/api/requisitions', async (req, res) => {
   try {
@@ -444,6 +508,7 @@ app.post('/api/requisitions', async (req, res) => {
     const iId = req.body.item_id || req.body.itemId || null;
     const iName = req.body.item_name || req.body.itemName || req.body.equipmentName || 'Equipment Item';
     const qty = parseInt(req.body.quantity, 10) || 1;
+    const purpose = req.body.purpose || '';
 
     const { data, error } = await supabase
       .from('requisitions')
@@ -453,6 +518,7 @@ app.post('/api/requisitions', async (req, res) => {
         item_id: iId,
         item_name: iName,
         quantity: qty,
+        purpose,
         status: 'pending',
         requested_at: new Date().toISOString()
       }])
@@ -495,12 +561,22 @@ app.get('/api/requisitions', async (req, res) => {
 app.patch('/api/requisitions/:id/status', async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
+    const nextStatus = (req.body.status || '').toLowerCase();
 
-    const updatePayload = { status: status.toLowerCase() };
-    if (status.toLowerCase() === 'approved' || status.toLowerCase() === 'claimed') {
+    const { data: existingReq, error: fetchErr } = await supabase
+      .from('requisitions')
+      .select('*')
+      .eq('id', id)
+      .single();
+
+    if (fetchErr) throw fetchErr;
+
+    const prevStatus = (existingReq.status || '').toLowerCase();
+    const updatePayload = { status: nextStatus };
+
+    if (nextStatus === 'approved' || nextStatus === 'claimed') {
       updatePayload.dispatched_at = new Date().toISOString();
-    } else if (status.toLowerCase() === 'returned') {
+    } else if (nextStatus === 'returned') {
       updatePayload.returned_at = new Date().toISOString();
     }
 
@@ -512,6 +588,32 @@ app.patch('/api/requisitions/:id/status', async (req, res) => {
       .single();
 
     if (error) throw error;
+
+    // Keep items.available_quantity synchronized with requisition lifecycle
+    if (existingReq.item_id) {
+      const { data: itemRow } = await supabase
+        .from('items')
+        .select('id, total_quantity, available_quantity')
+        .eq('id', existingReq.item_id)
+        .maybeSingle();
+
+      if (itemRow) {
+        const qty = Number(existingReq.quantity || 1);
+        let newAvail = Number(itemRow.available_quantity || 0);
+
+        if ((nextStatus === 'approved' || nextStatus === 'claimed') && prevStatus === 'pending') {
+          newAvail = Math.max(0, newAvail - qty);
+        } else if ((nextStatus === 'returned' || nextStatus === 'rejected') && (prevStatus === 'approved' || prevStatus === 'claimed')) {
+          newAvail = Math.min(Number(itemRow.total_quantity || newAvail + qty), newAvail + qty);
+        }
+
+        await supabase
+          .from('items')
+          .update({ available_quantity: newAvail, updated_at: new Date().toISOString() })
+          .eq('id', itemRow.id);
+      }
+    }
+
     invalidateCache('requisitions');
     invalidateCache('catalog');
     return res.json(data || {});
@@ -524,8 +626,7 @@ const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
   console.log(`SmartTrack Server active on port ${PORT}`);
 
-  // Keep-alive self-ping every 10 minutes in production to prevent Render 15-min cold starts
-  const renderUrl = process.env.RENDER_EXTERNAL_URL || 'https://smarttrack-backend-v614.onrender.com';
+  const renderUrl = process.env.RENDER_BASE_URL || process.env.RENDER_EXTERNAL_URL || 'https://smarttrack-backend-v614.onrender.com';
   if (process.env.NODE_ENV === 'production' || process.env.RENDER) {
     setInterval(() => {
       fetch(`${renderUrl}/health`).catch(() => {});
