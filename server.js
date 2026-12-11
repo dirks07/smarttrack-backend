@@ -347,26 +347,15 @@ app.post('/api/auth/login', async (req, res) => {
 // ==========================================
 app.get('/api/catalog', async (req, res) => {
   try {
-    if (req.query.fresh === '1') {
-      invalidateCache('catalog');
-    }
-
-    const cached = getCached('catalog_all');
-    if (cached) {
-      res.setHeader('X-Cache', 'HIT');
-      return res.json(cached);
-    }
-
+    invalidateCache('catalog');
+    res.setHeader('Cache-Control', 'no-store');
     const { data, error } = await supabase
       .from('items')
       .select('*')
       .order('name');
     if (error) throw error;
 
-    const payload = data || [];
-    setCached('catalog_all', payload);
-    res.setHeader('X-Cache', 'MISS');
-    res.json(payload);
+    res.json(data || []);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -441,6 +430,7 @@ async function handleUpdateCatalogItem(req, res) {
   try {
     const { id } = req.params;
     const {
+      origSku,
       sku,
       name,
       category,
@@ -450,6 +440,40 @@ async function handleUpdateCatalogItem(req, res) {
       total_quantity,
       available_quantity
     } = req.body;
+
+    let existing;
+    let lookupError;
+    const idLookup = await supabase
+      .from('items')
+      .select('id')
+      .eq('id', id)
+      .maybeSingle();
+    existing = idLookup.data;
+    lookupError = idLookup.error;
+
+    if (!existing) {
+      const skuCandidates = [...new Set([id, origSku].filter(Boolean).map(value => String(value).trim()))];
+      for (const skuCandidate of skuCandidates) {
+        const skuLookup = await supabase
+          .from('items')
+          .select('id')
+          .eq('sku', skuCandidate)
+          .maybeSingle();
+        if (skuLookup.error) {
+          if (!lookupError) lookupError = skuLookup.error;
+          continue;
+        }
+        if (skuLookup.data) {
+          existing = skuLookup.data;
+          break;
+        }
+      }
+    }
+
+    if (!existing) {
+      if (lookupError) throw lookupError;
+      return res.status(404).json({ error: `Catalog item "${id}" was not found.` });
+    }
 
     const updatePayload = { updated_at: new Date().toISOString() };
     if (sku !== undefined) updatePayload.sku = String(sku).trim();
@@ -464,13 +488,13 @@ async function handleUpdateCatalogItem(req, res) {
     const { data, error } = await supabase
       .from('items')
       .update(updatePayload)
-      .eq('id', id)
+      .eq('id', existing.id)
       .select('*')
       .single();
 
     if (error) throw error;
     invalidateCache('catalog');
-    return res.json(data);
+    return res.status(200).json({ success: true, item: data });
   } catch (err) {
     console.error('Update catalog item error:', err);
     return res.status(500).json({ error: err.message });
