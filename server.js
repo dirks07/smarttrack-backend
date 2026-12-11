@@ -1,139 +1,122 @@
+import dns from 'dns';
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import nodemailer from 'nodemailer';
-import dns from 'node:dns';
 import { createClient } from '@supabase/supabase-js';
 
-// Prioritize IPv4 DNS to eliminate Node.js/Render IPv6 timeout stalls
+// Prevent IPv6 DNS resolution delays when connecting to Supabase
 dns.setDefaultResultOrder('ipv4first');
+
 dotenv.config();
 
 const app = express();
+
 app.use(cors({
   origin: '*',
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Origin', 'X-Requested-With', 'Content-Type', 'Accept', 'Authorization']
 }));
-app.use(express.json());
+
+app.use(express.json({ limit: '5mb' }));
+
+// ==========================================
+// IN-MEMORY FAST CACHE (30-Second TTL)
+// ==========================================
+const apiCache = new Map();
+const CACHE_TTL_MS = 30 * 1000;
+
+function getCached(key) {
+  const entry = apiCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    apiCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function setCached(key, data) {
+  apiCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+function invalidateCache(prefix) {
+  for (const key of apiCache.keys()) {
+    if (key.startsWith(prefix)) apiCache.delete(key);
+  }
+}
+
+// ==========================================
+// HEALTH CHECK & SUPABASE CLIENT
+// ==========================================
+app.get('/health', (req, res) => {
+  res.status(200).json({ status: 'ok', uptime: Math.round(process.uptime()), timestamp: Date.now() });
+});
 
 const supabase = createClient(
   process.env.SUPABASE_URL || '',
-  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || ''
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '',
+  {
+    auth: { persistSession: false, autoRefreshToken: false }
+  }
 );
 
-// ==========================================
-// IN-MEMORY RAM CACHE (30-Second TTL)
-// ==========================================
-const CACHE_TTL_MS = 30 * 1000;
-const cache = {
-  catalog: { data: null, expiresAt: 0 },
-  requisitions: { data: null, expiresAt: 0 }
-};
-
-function getCache(key) {
-  const entry = cache[key];
-  if (entry && entry.data && Date.now() < entry.expiresAt) {
-    return entry.data;
-  }
-  return null;
-}
-
-function setCache(key, data) {
-  cache[key] = { data, expiresAt: Date.now() + CACHE_TTL_MS };
-}
-
-function invalidateCache(key) {
-  if (key) {
-    cache[key] = { data: null, expiresAt: 0 };
-  } else {
-    cache.catalog = { data: null, expiresAt: 0 };
-    cache.requisitions = { data: null, expiresAt: 0 };
-  }
-}
-
-// ==========================================
-// EMAIL DISPATCH (Nodemailer Gmail SMTP + Brevo Fallback)
-// ==========================================
+// Email dispatch via Brevo REST API
 async function sendActivationEmail(recipientEmail, recipientName, token, role) {
-  const backendUrl = process.env.RENDER_BASE_URL || 'https://smarttrack-backend-v614.onrender.com';
-  const activationUrl = `${backendUrl}/api/auth/activate?token=${token}&role=${role}`;
-  const htmlContent = `
-    <div style="background:#090d16;color:#ffffff;padding:32px;font-family:sans-serif;border-radius:12px;max-width:480px;margin:auto;">
-      <h2 style="color:#10b981;margin-bottom:8px;">CDM SMARTTRACK</h2>
-      <p style="color:#94a3b8;font-size:14px;margin-bottom:20px;">Equipment & Asset Management System</p>
-      <p style="font-size:15px;color:#f1f5f9;">Hello <strong>${recipientName}</strong>,</p>
-      <p style="color:#94a3b8;font-size:14px;line-height:1.5;">Click below to verify your email and activate your account:</p>
-      <div style="margin:24px 0;">
-        <a href="${activationUrl}" style="background:#10b981;color:#022c22;padding:12px 24px;border-radius:6px;font-weight:bold;text-decoration:none;display:inline-block;">Activate Account</a>
-      </div>
-      <p style="color:#64748b;font-size:12px;">Link: ${activationUrl}</p>
-    </div>
-  `;
-
-  const smtpUser = process.env.SMTP_USER || process.env.GMAIL_USER;
-  const smtpPass = process.env.SMTP_PASS || process.env.GMAIL_PASS;
-
-  if (smtpUser && smtpPass) {
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST || 'smtp.gmail.com',
-      port: Number(process.env.SMTP_PORT || 465),
-      secure: Number(process.env.SMTP_PORT || 465) === 465,
-      auth: { user: smtpUser.trim(), pass: smtpPass.trim() }
-    });
-
-    await transporter.sendMail({
-      from: `"CDM SmartTrack" <${smtpUser.trim()}>`,
-      to: recipientEmail.trim(),
-      subject: 'Activate Your CDM SmartTrack Account',
-      html: htmlContent
-    });
-    return;
+  const apiKey = process.env.BREVO_API_KEY;
+  if (!apiKey) {
+    throw new Error('BREVO_API_KEY is not configured');
   }
 
-  if (process.env.BREVO_API_KEY) {
-    const senderEmail = process.env.SENDER_EMAIL || 'dirkshaned@gmail.com';
-    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        'accept': 'application/json',
-        'api-key': process.env.BREVO_API_KEY.trim(),
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        sender: { name: 'CDM SmartTrack', email: senderEmail.trim() },
-        to: [{ email: recipientEmail.trim(), name: recipientName.trim() }],
-        subject: 'Activate Your CDM SmartTrack Account',
-        htmlContent
-      })
-    });
-    if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`Brevo error: ${errText}`);
-    }
+  const backendUrl = 'https://smarttrack-backend-v6l4.onrender.com';
+  const activationUrl = `${backendUrl}/api/auth/activate?token=${token}&role=${role}`;
+  const senderEmail = process.env.SENDER_EMAIL || 'dirkshaned@gmail.com';
+
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'accept': 'application/json',
+      'api-key': apiKey,
+      'content-type': 'application/json'
+    },
+    body: JSON.stringify({
+      sender: { name: 'CDM SmartTrack', email: senderEmail },
+      to: [{ email: recipientEmail, name: recipientName }],
+      subject: 'Activate Your CDM SmartTrack Account',
+      htmlContent: `
+        <div style="background:#090d16;color:#ffffff;padding:32px;text-align:center;font-family:sans-serif;border-radius:12px;max-width:500px;margin:auto;">
+          <h2 style="color:#10b981;letter-spacing:1px;margin-bottom:12px;">CDM SMARTTRACK</h2>
+          <p style="color:#94a3b8;font-size:14px;margin-bottom:24px;">Smart Equipment & Asset Management</p>
+          <p style="color:#e2e8f0;font-size:16px;">Hello <strong>${recipientName}</strong>,</p>
+          <p style="color:#94a3b8;font-size:14px;line-height:1.5;">Thank you for registering. Please confirm your email address to activate your account and start using the system.</p>
+          <a href="${activationUrl}" style="background:#10b981;color:#022c22;padding:12px 28px;text-decoration:none;font-weight:bold;font-size:15px;display:inline-block;border-radius:8px;margin:24px 0;">Activate Account</a>
+          <p style="color:#64748b;font-size:12px;">If you did not request this registration, you can safely ignore this email.</p>
+        </div>
+      `
+    })
+  });
+
+  if (!res.ok) {
+    const responseText = await res.text();
+    let message = responseText;
+    try {
+      const errorData = JSON.parse(responseText);
+      message = errorData.message || errorData.code || responseText;
+    } catch {}
+    throw new Error(`Brevo email dispatch failed (${res.status}): ${message || 'Unknown error'}`);
   }
 }
 
-// ==========================================
-// HEALTH & KEEP-ALIVE ENDPOINTS
-// ==========================================
 app.get('/', (req, res) => {
   res.send('SmartTrack API is live and operational.');
-});
-
-app.get('/health', (req, res) => {
-  res.status(200).json({
-    status: 'ok',
-    uptime: Math.round(process.uptime()),
-    timestamp: new Date().toISOString()
-  });
 });
 
 // ==========================================
 // AUTHENTICATION & ACTIVATION
 // ==========================================
+
+// Register Admin or Borrower
 app.post('/api/auth/register', async (req, res) => {
   try {
     const {
@@ -179,7 +162,7 @@ app.post('/api/auth/register', async (req, res) => {
           role: 'admin',
           is_verified: false
         }])
-        .select()
+        .select('id')
         .single();
 
       if (error) throw error;
@@ -190,13 +173,19 @@ app.post('/api/auth/register', async (req, res) => {
         { expiresIn: '1d' }
       );
 
-      sendActivationEmail(cleanEmail, resolvedName, token, 'admin').catch(err =>
-        console.error('Mail send error:', err.message)
-      );
+      try {
+        await sendActivationEmail(cleanEmail, resolvedName, token, 'admin');
+      } catch (mailError) {
+        console.error('Admin activation email dispatch failed:', mailError);
+        return res.status(502).json({
+          error: 'Registration was created, but the activation email could not be sent. Please contact the administrator.'
+        });
+      }
 
       return res.status(201).json({
         message: 'Registration successful! An activation link has been sent to your email.'
       });
+
     } else {
       const { data: existing } = await supabase
         .from('borrowers')
@@ -220,7 +209,7 @@ app.post('/api/auth/register', async (req, res) => {
       const { data, error } = await supabase
         .from('borrowers')
         .insert([insertPayload])
-        .select()
+        .select('id')
         .single();
 
       if (error) throw error;
@@ -231,9 +220,14 @@ app.post('/api/auth/register', async (req, res) => {
         { expiresIn: '1d' }
       );
 
-      sendActivationEmail(cleanEmail, resolvedName, token, 'borrower').catch(err =>
-        console.error('Mail send error:', err.message)
-      );
+      try {
+        await sendActivationEmail(cleanEmail, resolvedName, token, 'borrower');
+      } catch (mailError) {
+        console.error('Borrower activation email dispatch failed:', mailError);
+        return res.status(502).json({
+          error: 'Registration was created, but the activation email could not be sent. Please contact the administrator.'
+        });
+      }
 
       return res.status(201).json({
         message: 'Registration successful! An activation link has been sent to your email.'
@@ -245,6 +239,7 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
+// Email Activation Link Handler
 app.get('/api/auth/activate', async (req, res) => {
   try {
     const { token, role } = req.query;
@@ -256,7 +251,7 @@ app.get('/api/auth/activate', async (req, res) => {
     const { error } = await supabase
       .from(table)
       .update({ is_verified: true })
-      .filter('id', 'eq', decoded.id);
+      .eq('id', decoded.id);
 
     if (error) throw error;
 
@@ -276,7 +271,7 @@ app.get('/api/auth/activate', async (req, res) => {
   }
 });
 
-// Parallel Login Lookup (profiles + borrowers simultaneously)
+// Login (Parallel lookup across profiles and borrowers)
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, identifier, staff_id, staffId, password } = req.body;
@@ -287,32 +282,38 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(400).json({ error: 'Email/ID and password are required' });
     }
 
-    const [adminRes, borrowerRes] = await Promise.all([
+    // Query both tables in parallel for 2x faster sign-in
+    const [adminResult, borrowerResult] = await Promise.all([
       supabase
         .from('profiles')
-        .select('*')
+        .select('id, full_name, staff_id, email, password_hash, department, role, is_verified')
         .or(`email.ilike.${loginIdent},staff_id.ilike.${loginIdent}`)
         .maybeSingle(),
       supabase
         .from('borrowers')
-        .select('*')
+        .select('id, full_name, staff_id, email, password, department, is_verified')
         .or(`email.ilike.${loginIdent},staff_id.ilike.${loginIdent}`)
         .maybeSingle()
     ]);
 
-    const adminUser = adminRes.data;
+    const adminUser = adminResult.data;
     if (adminUser) {
       const storedHash = adminUser.password_hash || '';
       let isValid = cleanPassword === storedHash;
       if (!isValid && storedHash.startsWith('$2')) {
         isValid = await bcrypt.compare(cleanPassword, storedHash);
       }
+
       if (isValid) {
         if (!adminUser.is_verified) {
           return res.status(403).json({
             error: 'Account not verified. Please check your email to activate your account.'
           });
         }
+
+        const safeAdmin = { ...adminUser };
+        delete safeAdmin.password_hash;
+
         const token = jwt.sign(
           { id: adminUser.id, role: adminUser.role || 'admin', email: adminUser.email },
           process.env.JWT_SECRET || 'smarttrack-secret-key',
@@ -321,25 +322,30 @@ app.post('/api/auth/login', async (req, res) => {
         return res.json({
           message: 'Admin login successful',
           token,
-          user: adminUser,
-          profile: adminUser
+          user: safeAdmin,
+          profile: safeAdmin
         });
       }
     }
 
-    const borrowerUser = borrowerRes.data;
+    const borrowerUser = borrowerResult.data;
     if (borrowerUser) {
       const storedPass = borrowerUser.password || '';
       let isValid = cleanPassword === storedPass;
       if (!isValid && storedPass.startsWith('$2')) {
         isValid = await bcrypt.compare(cleanPassword, storedPass);
       }
+
       if (isValid) {
         if (!borrowerUser.is_verified) {
           return res.status(403).json({
             error: 'Account not verified. Please check your email to activate your account.'
           });
         }
+
+        const safeBorrower = { ...borrowerUser };
+        delete safeBorrower.password;
+
         const token = jwt.sign(
           { id: borrowerUser.id, role: 'borrower', email: borrowerUser.email },
           process.env.JWT_SECRET || 'smarttrack-secret-key',
@@ -348,8 +354,8 @@ app.post('/api/auth/login', async (req, res) => {
         return res.json({
           message: 'Borrower login successful',
           token,
-          user: borrowerUser,
-          profile: borrowerUser
+          user: safeBorrower,
+          profile: safeBorrower
         });
       }
     }
@@ -362,72 +368,27 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 // ==========================================
-// CATALOG & RESTOCK (items table)
+// CATALOG & RESTOCK (items table + RAM Cache)
 // ==========================================
 app.get('/api/catalog', async (req, res) => {
   try {
-    const cached = getCache('catalog');
-    if (cached && req.query.fresh !== '1') {
+    const cached = getCached('catalog_all');
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
       return res.json(cached);
     }
 
     const { data, error } = await supabase
       .from('items')
-      .select('*')
+      .select('id,sku,name,category,unit,total_quantity,available_quantity')
       .order('name');
-
     if (error) throw error;
-    const rows = data ?? [];
-    if (!Array.isArray(rows)) throw new Error('Catalog query did not return an array.');
 
-    const normalized = rows.map(item => {
-      const rawCategory = String(item.category || item.item_category || 'Equipment').trim();
-      const rawDestination = String(item.destination || '').trim().toLowerCase();
-      let cleanCategory = rawCategory.replace(/\[RECORDS_ONLY\]/ig, '').trim();
-      let cleanLocation = item.location || null;
-      let recordsOnly = Boolean(item.records_only) ||
-        /\[RECORDS_ONLY\]/i.test(rawCategory) ||
-        rawDestination === 'other';
-
-      if (cleanCategory.includes(' ||| ')) {
-        const parts = cleanCategory.split(' ||| ');
-        cleanCategory = parts[0].trim();
-        if (!cleanLocation) cleanLocation = parts[1].trim();
-      } else if (cleanCategory.includes(' - Loc: ')) {
-        const parts = cleanCategory.split(' - Loc: ');
-        cleanCategory = parts[0].trim();
-        if (!cleanLocation) cleanLocation = parts[1].trim();
-      }
-
-      const categoryKey = cleanCategory.toLowerCase();
-      if (['consumable', 'consumables', 'peripheral', 'peripherals'].includes(categoryKey)) {
-        cleanCategory = 'Consumable';
-      } else if (['equipment', 'equipments'].includes(categoryKey)) {
-        cleanCategory = 'Equipment';
-      } else if (categoryKey === 'other') {
-        cleanCategory = 'Other';
-        recordsOnly = true;
-      }
-
-      return {
-        ...item,
-        category: cleanCategory || 'Equipment',
-        item_category: cleanCategory || 'Equipment',
-        destination: recordsOnly ? 'Other' : 'Catalog',
-        records_only: recordsOnly,
-        location: cleanLocation,
-        title: item.name,
-        equipmentName: item.name,
-        available: item.available_quantity ?? item.availability ?? 0,
-        available_quantity: item.available_quantity ?? item.availability ?? 0,
-        total: item.total_quantity
-      };
-    });
-
-    setCache('catalog', normalized);
-    res.json(normalized);
+    const payload = data || [];
+    setCached('catalog_all', payload);
+    res.setHeader('X-Cache', 'MISS');
+    res.json(payload);
   } catch (err) {
-    console.error('Catalog fetch error:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -438,77 +399,47 @@ app.post('/api/catalog', async (req, res) => {
     const qty = parseInt(quantity, 10) || 1;
     const cleanSku = (sku || '').trim();
 
-    const { data: existing } = await supabase
+    const { data: existing, error: lookupError } = await supabase
       .from('items')
-      .select('*')
+      .select('id,name,category,total_quantity,available_quantity')
       .eq('sku', cleanSku)
       .maybeSingle();
 
+    if (lookupError) throw lookupError;
+
     if (existing) {
-      const currentAvail = Number(existing.available_quantity ?? existing.availability ?? 0);
-      const nextTotal = Number(existing.total_quantity || 0) + qty;
-      const nextAvail = currentAvail + qty;
-      const updatePayload = {
-        total_quantity: nextTotal,
-        available_quantity: nextAvail,
-        updated_at: new Date().toISOString()
-      };
-
-      let updateResult = await supabase
+      const { data, error } = await supabase
         .from('items')
-        .update(updatePayload)
-        .filter('id', 'eq', existing.id)
-        .select()
+        .update({
+          name: (name || existing.name || '').trim(),
+          category: category || existing.category || 'Equipment',
+          total_quantity: Number(existing.total_quantity || 0) + qty,
+          available_quantity: Number(existing.available_quantity || 0) + qty,
+          updated_at: new Date().toISOString()
+        })
+        .eq('id', existing.id)
+        .select('id,sku,name,category,total_quantity,available_quantity')
         .single();
 
-      if (updateResult.error && /available_quantity/i.test(updateResult.error.message || '')) {
-        const legacyPayload = { ...updatePayload, availability: nextAvail };
-        delete legacyPayload.available_quantity;
-        updateResult = await supabase
-          .from('items')
-          .update(legacyPayload)
-          .filter('id', 'eq', existing.id)
-          .select()
-          .single();
-      }
-
-      if (updateResult.error) throw updateResult.error;
+      if (error) throw error;
       invalidateCache('catalog');
-      return res.json({
-        ...updateResult.data,
-        available_quantity: Number(updateResult.data.available_quantity ?? updateResult.data.availability ?? nextAvail)
-      });
+      return res.json(data);
     } else {
-      const insertPayload = {
-        sku: cleanSku,
-        name: (name || '').trim(),
-        category: category || 'Equipment',
-        total_quantity: qty,
-        available_quantity: qty
-      };
-
-      let insertResult = await supabase
+      const { data, error } = await supabase
         .from('items')
-        .insert([insertPayload])
-        .select()
+        .insert([{
+          sku: cleanSku,
+          name: (name || '').trim(),
+          category: category || 'Equipment',
+          total_quantity: qty,
+          available_quantity: qty
+        }])
+        .select('id,sku,name,category,total_quantity,available_quantity')
         .single();
 
-      if (insertResult.error && /available_quantity/i.test(insertResult.error.message || '')) {
-        const legacyPayload = { ...insertPayload, availability: qty };
-        delete legacyPayload.available_quantity;
-        insertResult = await supabase
-          .from('items')
-          .insert([legacyPayload])
-          .select()
-          .single();
-      }
-
-      if (insertResult.error) throw insertResult.error;
+      if (error) throw error;
       invalidateCache('catalog');
-      return res.status(201).json({
-        ...insertResult.data,
-        available_quantity: Number(insertResult.data.available_quantity ?? insertResult.data.availability ?? qty)
-      });
+      return res.status(201).json(data);
     }
   } catch (err) {
     console.error('Restock API error:', err);
@@ -516,90 +447,121 @@ app.post('/api/catalog', async (req, res) => {
   }
 });
 
+app.put('/api/catalog/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { origSku, sku, name, category, total_quantity, available_quantity } = req.body;
+    const cleanSku = (sku || '').trim();
+    const cleanName = (name || '').trim();
+    const totalQty = Number(total_quantity);
+    const availableQty = Number(available_quantity);
+
+    if (!cleanSku || !cleanName) {
+      return res.status(400).json({ error: 'SKU and name are required.' });
+    }
+    if (!Number.isFinite(totalQty) || totalQty < 0 || !Number.isFinite(availableQty) || availableQty < 0) {
+      return res.status(400).json({ error: 'Total and available quantities must be non-negative numbers.' });
+    }
+
+    let existing = null;
+    if (id !== origSku) {
+      const { data, error } = await supabase
+        .from('items')
+        .select('id')
+        .eq('id', id)
+        .maybeSingle();
+      if (error) throw error;
+      existing = data;
+    }
+    if (!existing) {
+      const lookupSku = (origSku || id).trim();
+      const { data, error } = await supabase
+        .from('items')
+        .select('id')
+        .eq('sku', lookupSku)
+        .maybeSingle();
+      if (error) throw error;
+      existing = data;
+    }
+    if (!existing) return res.status(404).json({ error: 'Catalog item not found.' });
+
+    const { data, error } = await supabase
+      .from('items')
+      .update({
+        sku: cleanSku,
+        name: cleanName,
+        category: category || 'Equipment',
+        total_quantity: totalQty,
+        available_quantity: availableQty,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', existing.id)
+      .select('id,sku,name,category,unit,total_quantity,available_quantity')
+      .single();
+    if (error) throw error;
+
+    invalidateCache('catalog');
+    return res.json(data);
+  } catch (err) {
+    console.error('Catalog update API error:', err);
+    return res.status(500).json({ error: err.message || 'Catalog update failed.' });
+  }
+});
+
 // ==========================================
-// REQUISITION ROUTES
+// REQUISITION ROUTES (RAM Cache + Auto-Invalidate)
 // ==========================================
 app.post('/api/requisitions', async (req, res) => {
   try {
-    const { borrower_id, borrower_name, item_id, equipment_id, item_name, quantity, purpose } = req.body;
-
-    const bName = (borrower_name && borrower_name.trim()) ? borrower_name.trim() : 'Student Borrower';
-    const bId = (borrower_id && borrower_id.trim()) ? borrower_id.trim() : 'STU-001';
-    const resolvedItem = item_name || 'Equipment Item';
-    const resolvedItemId = String(item_id || equipment_id || '');
-    const ticketNo = 'ST-' + Math.floor(100000 + Math.random() * 900000);
-
-    const insertPayload = {
-      ticket_no: ticketNo,
-      borrower_id: bId,
-      borrower_name: bName,
-      item_name: resolvedItem,
-      quantity: parseInt(quantity, 10) || 1,
-      purpose: purpose || 'Academic Project',
-      status: 'pending',
-      requested_at: new Date().toISOString()
-    };
-
-    if (resolvedItemId) {
-      insertPayload.item_id = resolvedItemId;
-      insertPayload.equipment_id = resolvedItemId;
-    }
+    const bId = req.body.borrower_id || req.body.borrowerId || null;
+    const bName = req.body.borrower_name || req.body.borrowerName || 'Borrower';
+    const iId = req.body.item_id || req.body.itemId || null;
+    const iName = req.body.item_name || req.body.itemName || req.body.equipmentName || 'Equipment Item';
+    const qty = parseInt(req.body.quantity, 10) || 1;
 
     const { data, error } = await supabase
       .from('requisitions')
-      .insert([insertPayload])
+      .insert([{
+        borrower_id: bId,
+        borrower_name: bName,
+        item_id: iId,
+        item_name: iName,
+        quantity: qty,
+        status: 'pending',
+        requested_at: new Date().toISOString()
+      }])
       .select()
       .single();
 
-    if (error) {
-      console.error('Supabase Requisition Insert Error:', error);
-      return res.status(500).json({ error: error.message });
-    }
-
+    if (error) throw error;
     invalidateCache('requisitions');
     res.status(201).json(data);
   } catch (err) {
-    console.error('Requisition creation error:', err);
+    console.error('Requisition error:', err);
     res.status(500).json({ error: err.message });
   }
 });
 
 app.get('/api/requisitions', async (req, res) => {
   try {
-    const cached = getCache('requisitions');
-    if (cached && req.query.fresh !== '1') {
+    const cached = getCached('requisitions_all');
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
       return res.json(cached);
     }
 
     const { data, error } = await supabase
       .from('requisitions')
       .select('*')
-      .order('requested_at', { ascending: false });
-
+      .order('requested_at', { ascending: false })
+      .limit(300);
     if (error) throw error;
-    const rows = data || [];
-    setCache('requisitions', rows);
-    res.json(rows);
+
+    const payload = data || [];
+    setCached('requisitions_all', payload);
+    res.setHeader('X-Cache', 'MISS');
+    res.json(payload);
   } catch (err) {
-    console.error('Fetch requisitions error:', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/requisitions/borrower/:identifier', async (req, res) => {
-  try {
-    const rawId = decodeURIComponent(req.params.identifier).trim();
-
-    const { data, error } = await supabase
-      .from('requisitions')
-      .select('*')
-      .or(`borrower_name.ilike.%${rawId}%,borrower_id.eq.${rawId}`)
-      .order('requested_at', { ascending: false });
-
-    if (error) throw error;
-    res.json(data || []);
-  } catch (err) {
-    console.error('Fetch borrower tickets error:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -609,93 +571,38 @@ app.patch('/api/requisitions/:id/status', async (req, res) => {
     const { id } = req.params;
     const { status } = req.body;
 
-    const updatePayload = { status };
-    if (status === 'claimed') {
+    const updatePayload = { status: status.toLowerCase() };
+    if (status.toLowerCase() === 'approved' || status.toLowerCase() === 'claimed') {
       updatePayload.dispatched_at = new Date().toISOString();
-    } else if (status === 'returned') {
+    } else if (status.toLowerCase() === 'returned') {
       updatePayload.returned_at = new Date().toISOString();
     }
 
     const { data, error } = await supabase
       .from('requisitions')
       .update(updatePayload)
-      .filter('id', 'eq', id)
+      .eq('id', id)
       .select()
       .single();
 
-    if (error) {
-      console.error('Requisition status update error:', error);
-      return res.status(500).json({ error: error.message });
-    }
-
-    try {
-      if (data && data.item_name) {
-        const { data: itemData } = await supabase
-          .from('items')
-          .select('*')
-          .ilike('name', data.item_name.trim())
-          .maybeSingle();
-
-        if (itemData) {
-          const qtyDelta = parseInt(data.quantity, 10) || 1;
-          const currentAvail = Number(itemData.available_quantity ?? itemData.availability ?? 0);
-          let newQty = currentAvail;
-
-          if (status === 'claimed') {
-            newQty = Math.max(0, currentAvail - qtyDelta);
-          } else if (status === 'returned') {
-            newQty = Math.min(
-              Number(itemData.total_quantity || 0),
-              currentAvail + qtyDelta
-            );
-          }
-
-          const { error: stockErr } = await supabase
-            .from('items')
-            .update({ available_quantity: newQty })
-            .filter('id', 'eq', itemData.id);
-
-          if (stockErr && stockErr.message && stockErr.message.includes('available_quantity')) {
-            await supabase
-              .from('items')
-              .update({ availability: newQty })
-              .filter('id', 'eq', itemData.id);
-          }
-        }
-      }
-    } catch (stockErr) {
-      console.warn('Inventory quantity adjust warning (non-fatal):', stockErr.message);
-    }
-
-    invalidateCache();
-    return res.json(data);
-  } catch (err) {
-    console.error('Status update error:', err);
-    res.status(500).json({ error: err.message || 'Internal server error' });
-  }
-});
-
-app.delete('/api/requisitions/:id', async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { data, error } = await supabase
-      .from('requisitions')
-      .delete()
-      .filter('id', 'eq', id)
-      .select();
-
-    if (error) {
-      console.error('Delete requisition error:', error);
-      return res.status(500).json({ error: error.message });
-    }
-
+    if (error) throw error;
     invalidateCache('requisitions');
-    return res.json({ message: 'Ticket deleted successfully', data });
+    invalidateCache('catalog');
+    return res.json(data || {});
   } catch (err) {
-    console.error('Fatal delete error:', err);
-    return res.status(500).json({ error: err.message || 'Internal server error' });
+    res.status(500).json({ error: err.message });
   }
 });
 
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`SmartTrack Server active on port ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`SmartTrack Server active on port ${PORT}`);
+
+  // Keep-alive self-ping every 10 minutes in production to prevent Render 15-min cold starts
+  const renderUrl = process.env.RENDER_EXTERNAL_URL || 'https://smarttrack-backend-v6l4.onrender.com';
+  if (process.env.NODE_ENV === 'production' || process.env.RENDER) {
+    setInterval(() => {
+      fetch(`${renderUrl}/health`).catch(() => {});
+    }, 10 * 60 * 1000);
+  }
+});
