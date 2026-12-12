@@ -57,6 +57,75 @@ function invalidateCache(key) {
 // ==========================================
 // EMAIL DISPATCH (Nodemailer Gmail SMTP + Brevo Fallback)
 // ==========================================
+async function dispatchSystemEmail({ to, recipientName, subject, html }) {
+  const smtpUser = process.env.SMTP_USER || process.env.GMAIL_USER || process.env.EMAIL_USER;
+  const smtpPass = process.env.SMTP_PASS || process.env.GMAIL_PASS || process.env.EMAIL_PASS;
+  const host = process.env.SMTP_HOST || 'smtp.gmail.com';
+  let lastError = null;
+
+  if (smtpUser && smtpPass) {
+    const cleanUser = smtpUser.trim();
+    const cleanPass = smtpPass.replace(/\s+/g, '').trim();
+    const preferredPort = Number(process.env.SMTP_PORT || 465);
+    const portsToTry = preferredPort === 465 ? [465, 587] : [preferredPort, 465];
+
+    for (const port of portsToTry) {
+      try {
+        const transporter = nodemailer.createTransport({
+          host,
+          port,
+          secure: port === 465,
+          requireTLS: port === 587,
+          auth: { user: cleanUser, pass: cleanPass },
+          tls: { rejectUnauthorized: false },
+          connectionTimeout: 10000,
+          greetingTimeout: 10000,
+          socketTimeout: 15000
+        });
+
+        await transporter.sendMail({
+          from: `"CDM SmartTrack" <${cleanUser}>`,
+          to: to.trim(),
+          subject,
+          html
+        });
+        return;
+      } catch (err) {
+        lastError = err;
+        console.warn(`SMTP attempt on port ${port} failed:`, err.message);
+      }
+    }
+  }
+
+  if (process.env.BREVO_API_KEY) {
+    const senderEmail = process.env.SENDER_EMAIL || smtpUser || 'dirkshaned@gmail.com';
+    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'accept': 'application/json',
+        'api-key': process.env.BREVO_API_KEY.trim(),
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({
+        sender: { name: 'CDM SmartTrack', email: senderEmail.trim() },
+        to: [{ email: to.trim(), name: (recipientName || 'Borrower').trim() }],
+        subject,
+        htmlContent: html
+      })
+    });
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`Brevo error: ${errText}`);
+    }
+    return;
+  }
+
+  if (lastError) {
+    throw new Error(`Email delivery failed (${lastError.message}). Verify GMAIL_USER, GMAIL_PASS (16-char Google App Password), and SMTP_PORT=465 in Render.`);
+  }
+  throw new Error('Email service not configured: set GMAIL_USER and GMAIL_PASS (16-char Google App Password) in Render Environment Variables.');
+}
+
 async function sendActivationEmail(recipientEmail, recipientName, token, role) {
   const backendUrl = process.env.RENDER_BASE_URL || 'https://smarttrack-backend-v6l4.onrender.com';
   const activationUrl = `${backendUrl}/api/auth/activate?token=${token}&role=${role}`;
@@ -73,59 +142,13 @@ async function sendActivationEmail(recipientEmail, recipientName, token, role) {
     </div>
   `;
 
-  const smtpUser = process.env.SMTP_USER || process.env.GMAIL_USER || process.env.EMAIL_USER;
-  const smtpPass = process.env.SMTP_PASS || process.env.GMAIL_PASS || process.env.EMAIL_PASS;
-
-  if (smtpUser && smtpPass) {
-    const port = Number(process.env.SMTP_PORT || 587);
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST || 'smtp.gmail.com',
-      port,
-      secure: port === 465,
-      requireTLS: port === 587,
-      auth: { user: smtpUser.trim(), pass: smtpPass.replace(/\s+/g, '').trim() },
-      tls: { rejectUnauthorized: false },
-      connectionTimeout: 15000,
-      greetingTimeout: 15000,
-      socketTimeout: 20000
-    });
-
-    await transporter.sendMail({
-      from: `"CDM SmartTrack" <${smtpUser.trim()}>`,
-      to: recipientEmail.trim(),
-      subject: 'Activate Your CDM SmartTrack Account',
-      html: htmlContent
-    });
-    return;
-  }
-
-  if (!process.env.BREVO_API_KEY) {
-    throw new Error('Email service not configured: set GMAIL_USER and GMAIL_PASS (16-char Google App Password) in Render Environment Variables.');
-  }
-
-  if (process.env.BREVO_API_KEY) {
-    const senderEmail = process.env.SENDER_EMAIL || 'dirkshaned@gmail.com';
-    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        'accept': 'application/json',
-        'api-key': process.env.BREVO_API_KEY.trim(),
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        sender: { name: 'CDM SmartTrack', email: senderEmail.trim() },
-        to: [{ email: recipientEmail.trim(), name: recipientName.trim() }],
-        subject: 'Activate Your CDM SmartTrack Account',
-        htmlContent
-      })
-    });
-    if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`Brevo error: ${errText}`);
-    }
-  }
+  await dispatchSystemEmail({
+    to: recipientEmail,
+    recipientName,
+    subject: 'Activate Your CDM SmartTrack Account',
+    html: htmlContent
+  });
 }
-
 
 async function sendPasswordResetOtpEmail(recipientEmail, recipientName, otpCode) {
   const htmlContent = `
@@ -141,55 +164,12 @@ async function sendPasswordResetOtpEmail(recipientEmail, recipientName, otpCode)
     </div>
   `;
 
-  const smtpUser = process.env.SMTP_USER || process.env.GMAIL_USER || process.env.EMAIL_USER;
-  const smtpPass = process.env.SMTP_PASS || process.env.GMAIL_PASS || process.env.EMAIL_PASS;
-
-  if (smtpUser && smtpPass) {
-    const port = Number(process.env.SMTP_PORT || 587);
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST || 'smtp.gmail.com',
-      port,
-      secure: port === 465,
-      requireTLS: port === 587,
-      auth: { user: smtpUser.trim(), pass: smtpPass.replace(/\s+/g, '').trim() },
-      tls: { rejectUnauthorized: false },
-      connectionTimeout: 15000,
-      greetingTimeout: 15000,
-      socketTimeout: 20000
-    });
-
-    await transporter.sendMail({
-      from: `"CDM SmartTrack" <${smtpUser.trim()}>`,
-      to: recipientEmail.trim(),
-      subject: `CDM SmartTrack Password Reset Code: ${otpCode}`,
-      html: htmlContent
-    });
-    return;
-  }
-
-  if (!process.env.BREVO_API_KEY) {
-    throw new Error('Email service not configured: set GMAIL_USER and GMAIL_PASS in Render Environment Variables.');
-  }
-
-  const senderEmail = process.env.SENDER_EMAIL || 'dirkshaned@gmail.com';
-  const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-    method: 'POST',
-    headers: {
-      'accept': 'application/json',
-      'api-key': process.env.BREVO_API_KEY.trim(),
-      'content-type': 'application/json'
-    },
-    body: JSON.stringify({
-      sender: { name: 'CDM SmartTrack', email: senderEmail.trim() },
-      to: [{ email: recipientEmail.trim(), name: (recipientName || 'Borrower').trim() }],
-      subject: `CDM SmartTrack Password Reset Code: ${otpCode}`,
-      htmlContent
-    })
+  await dispatchSystemEmail({
+    to: recipientEmail,
+    recipientName,
+    subject: `CDM SmartTrack Password Reset Code: ${otpCode}`,
+    html: htmlContent
   });
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Brevo error: ${errText}`);
-  }
 }
 
 // ==========================================
