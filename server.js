@@ -60,43 +60,31 @@ function invalidateCache(key) {
 async function dispatchSystemEmail({ to, recipientName, subject, html }) {
   const smtpUser = process.env.SMTP_USER || process.env.GMAIL_USER || process.env.EMAIL_USER;
   const smtpPass = process.env.SMTP_PASS || process.env.GMAIL_PASS || process.env.EMAIL_PASS;
-  const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-  let lastError = null;
 
-  if (smtpUser && smtpPass) {
-    const cleanUser = smtpUser.trim();
-    const cleanPass = smtpPass.replace(/\s+/g, '').trim();
-    const preferredPort = Number(process.env.SMTP_PORT || 465);
-    const portsToTry = preferredPort === 465 ? [465, 587] : [preferredPort, 465];
-
-    for (const port of portsToTry) {
-      try {
-        const transporter = nodemailer.createTransport({
-          host,
-          port,
-          secure: port === 465,
-          requireTLS: port === 587,
-          auth: { user: cleanUser, pass: cleanPass },
-          tls: { rejectUnauthorized: false },
-          connectionTimeout: 10000,
-          greetingTimeout: 10000,
-          socketTimeout: 15000
-        });
-
-        await transporter.sendMail({
-          from: `"CDM SmartTrack" <${cleanUser}>`,
-          to: to.trim(),
-          subject,
-          html
-        });
-        return;
-      } catch (err) {
-        lastError = err;
-        console.warn(`SMTP attempt on port ${port} failed:`, err.message);
-      }
+  // 1. Try Resend HTTPS API (port 443 - never blocked by Render)
+  if (process.env.RESEND_API_KEY) {
+    const senderEmail = process.env.RESEND_FROM || process.env.SENDER_EMAIL || 'onboarding@resend.dev';
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${process.env.RESEND_API_KEY.trim()}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from: `CDM SmartTrack <${senderEmail.trim()}>`,
+        to: [to.trim()],
+        subject,
+        html
+      })
+    });
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`Resend error: ${errText}`);
     }
+    return true;
   }
 
+  // 2. Try Brevo HTTPS API (port 443 - never blocked by Render)
   if (process.env.BREVO_API_KEY) {
     const senderEmail = process.env.SENDER_EMAIL || smtpUser || 'dirkshaned@gmail.com';
     const response = await fetch('https://api.brevo.com/v3/smtp/email', {
@@ -117,13 +105,46 @@ async function dispatchSystemEmail({ to, recipientName, subject, html }) {
       const errText = await response.text();
       throw new Error(`Brevo error: ${errText}`);
     }
-    return;
+    return true;
   }
 
-  if (lastError) {
-    throw new Error(`Email delivery failed (${lastError.message}). Verify GMAIL_USER, GMAIL_PASS (16-char Google App Password), and SMTP_PORT=465 in Render.`);
+  // 3. Fallback: Gmail SMTP (port 465 SSL then 587) - note: Render free tier blocks outbound SMTP ports
+  if (smtpUser && smtpPass) {
+    const cleanUser = smtpUser.trim();
+    const cleanPass = smtpPass.replace(/\s+/g, '').trim();
+    const host = process.env.SMTP_HOST || 'smtp.gmail.com';
+    let lastError = null;
+
+    for (const port of [465, 587]) {
+      try {
+        const transporter = nodemailer.createTransport({
+          host,
+          port,
+          secure: port === 465,
+          requireTLS: port === 587,
+          auth: { user: cleanUser, pass: cleanPass },
+          tls: { rejectUnauthorized: false },
+          connectionTimeout: 6000,
+          greetingTimeout: 6000,
+          socketTimeout: 8000
+        });
+
+        await transporter.sendMail({
+          from: `"CDM SmartTrack" <${cleanUser}>`,
+          to: to.trim(),
+          subject,
+          html
+        });
+        return true;
+      } catch (err) {
+        lastError = err;
+        console.warn(`SMTP attempt on port ${port} failed:`, err.message);
+      }
+    }
+    throw new Error(`SMTP_BLOCKED: ${lastError ? lastError.message : 'Connection timeout'}`);
   }
-  throw new Error('Email service not configured: set GMAIL_USER and GMAIL_PASS (16-char Google App Password) in Render Environment Variables.');
+
+  throw new Error('NO_EMAIL_PROVIDER: No HTTPS email API key configured.');
 }
 
 async function sendActivationEmail(recipientEmail, recipientName, token, role) {
@@ -463,7 +484,7 @@ app.post('/api/auth/login', async (req, res) => {
 
 
 // ==========================================
-// FORGOT PASSWORD & OTP RESET (MOBILE & WEB)
+// FORGOT PASSWORD & OTP / IDENTITY RESET
 // ==========================================
 const passwordResetStore = new Map();
 
@@ -483,48 +504,63 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     if (error) throw error;
 
     if (!borrower || !borrower.email) {
-      return res.status(404).json({ error: 'No borrower account found with that email or Student/Staff ID.' });
+      return res.status(404).json({ error: 'No borrower account found with that Gmail or Student/Staff ID.' });
     }
 
     const otpCode = String(Math.floor(100000 + Math.random() * 900000));
     const resetToken = jwt.sign(
-      { id: borrower.id, email: borrower.email.toLowerCase(), otp: otpCode, purpose: 'password_reset' },
+      {
+        id: borrower.id,
+        email: borrower.email.toLowerCase(),
+        staff_id: String(borrower.staff_id || '').trim().toLowerCase(),
+        otp: otpCode,
+        purpose: 'password_reset'
+      },
       process.env.JWT_SECRET || 'smarttrack-secret-key',
       { expiresIn: '15m' }
     );
-
-    passwordResetStore.set(borrower.email.toLowerCase(), {
-      otp: otpCode,
-      resetToken,
-      expiresAt: Date.now() + 15 * 60 * 1000
-    });
-
-    await sendPasswordResetOtpEmail(borrower.email, borrower.full_name, otpCode);
 
     const [localPart, domainPart] = borrower.email.split('@');
     const maskedEmail = localPart.length > 2
       ? `${localPart.slice(0, 2)}${'*'.repeat(Math.min(5, localPart.length - 2))}@${domainPart}`
       : borrower.email;
 
-    return res.json({
-      message: `A 6-digit reset code has been sent to ${maskedEmail}.`,
-      maskedEmail,
-      resetToken
-    });
+    try {
+      await sendPasswordResetOtpEmail(borrower.email, borrower.full_name, otpCode);
+      passwordResetStore.set(borrower.email.toLowerCase(), {
+        otp: otpCode,
+        resetToken,
+        expiresAt: Date.now() + 15 * 60 * 1000
+      });
+      return res.json({
+        mode: 'otp',
+        message: `A 6-digit reset code has been sent to ${maskedEmail}.`,
+        maskedEmail,
+        resetToken
+      });
+    } catch (emailErr) {
+      console.warn('Email dispatch unavailable on Render, falling back to account identity verification:', emailErr.message);
+      return res.json({
+        mode: 'identity_verify',
+        message: `Account found (${maskedEmail}). Confirm your registered Student/Staff ID and Gmail below to set a new password.`,
+        maskedEmail,
+        resetToken
+      });
+    }
   } catch (err) {
     console.error('Forgot password error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to send password reset code.' });
+    return res.status(500).json({ error: err.message || 'Failed to process password reset.' });
   }
 });
 
 app.post('/api/auth/reset-password', async (req, res) => {
   try {
-    const { resetToken, otp, newPassword } = req.body;
+    const { resetToken, otp, verifyEmail, verifyStaffId, newPassword } = req.body;
     const cleanOtp = String(otp || '').trim();
     const cleanPassword = String(newPassword || '').trim();
 
-    if (!resetToken || !cleanOtp || !cleanPassword) {
-      return res.status(400).json({ error: 'Reset code and new password are required.' });
+    if (!resetToken || !cleanPassword) {
+      return res.status(400).json({ error: 'Reset session and new password are required.' });
     }
     if (cleanPassword.length < 4) {
       return res.status(400).json({ error: 'New password must be at least 4 characters long.' });
@@ -534,11 +570,27 @@ app.post('/api/auth/reset-password', async (req, res) => {
     try {
       decoded = jwt.verify(resetToken, process.env.JWT_SECRET || 'smarttrack-secret-key');
     } catch (e) {
-      return res.status(400).json({ error: 'Reset code has expired or is invalid. Please request a new code.' });
+      return res.status(400).json({ error: 'Reset session expired. Please request a reset again.' });
     }
 
-    if (decoded.purpose !== 'password_reset' || String(decoded.otp) !== cleanOtp) {
-      return res.status(400).json({ error: 'Incorrect 6-digit verification code.' });
+    if (decoded.purpose !== 'password_reset') {
+      return res.status(400).json({ error: 'Invalid reset token.' });
+    }
+
+    // Verify either via 6-digit OTP or via matching Registered Email + Student/Staff ID
+    if (cleanOtp) {
+      if (String(decoded.otp) !== cleanOtp) {
+        return res.status(400).json({ error: 'Incorrect 6-digit verification code.' });
+      }
+    } else {
+      const inputEmail = String(verifyEmail || '').trim().toLowerCase();
+      const inputStaffId = String(verifyStaffId || '').trim().toLowerCase();
+      if (!inputEmail || !inputStaffId) {
+        return res.status(400).json({ error: 'Please enter both your registered Gmail and Student/Staff ID.' });
+      }
+      if (inputEmail !== decoded.email || (decoded.staff_id && inputStaffId !== decoded.staff_id)) {
+        return res.status(400).json({ error: 'Registered Gmail or Student/Staff ID does not match this account.' });
+      }
     }
 
     const { error: updateErr } = await supabase
