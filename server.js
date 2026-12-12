@@ -171,24 +171,27 @@ async function sendActivationEmail(recipientEmail, recipientName, token, role) {
   });
 }
 
-async function sendPasswordResetOtpEmail(recipientEmail, recipientName, otpCode) {
+async function sendAccountPasswordEmail(recipientEmail, recipientName, accountPassword, staffId) {
   const htmlContent = `
     <div style="background:#090d16;color:#ffffff;padding:32px;font-family:sans-serif;border-radius:12px;max-width:480px;margin:auto;border:1px solid #1e293b;">
       <h2 style="color:#10b981;margin-bottom:6px;">CDM SMARTTRACK</h2>
-      <p style="color:#94a3b8;font-size:13px;margin-bottom:20px;">Password Reset Verification Code</p>
+      <p style="color:#94a3b8;font-size:13px;margin-bottom:20px;">Account Password Recovery</p>
       <p style="font-size:15px;color:#f1f5f9;">Hello <strong>${recipientName || 'Borrower'}</strong>,</p>
-      <p style="color:#94a3b8;font-size:14px;line-height:1.5;">Use the 6-digit verification code below in the SmartTrack mobile app to reset your password. This code expires in <strong>15 minutes</strong>.</p>
-      <div style="margin:24px 0;text-align:center;background:#0f172a;border:1px solid #10b981;border-radius:10px;padding:18px;">
-        <span style="font-size:30px;font-weight:bold;letter-spacing:8px;color:#10b981;font-family:monospace;">${otpCode}</span>
+      <p style="color:#94a3b8;font-size:14px;line-height:1.5;">Here are your CDM SmartTrack mobile app sign-in details:</p>
+      <div style="margin:20px 0;background:#0f172a;border:1px solid #10b981;border-radius:10px;padding:18px;">
+        ${staffId ? `<p style="margin:0 0 8px 0;color:#94a3b8;font-size:12px;">Borrower ID: <strong style="color:#f1f5f9;font-family:monospace;">${staffId}</strong></p>` : ''}
+        <p style="margin:0 0 6px 0;color:#94a3b8;font-size:12px;">Gmail: <strong style="color:#f1f5f9;">${recipientEmail}</strong></p>
+        <p style="margin:10px 0 4px 0;color:#94a3b8;font-size:12px;">Password:</p>
+        <div style="font-size:24px;font-weight:bold;letter-spacing:2px;color:#10b981;font-family:monospace;">${accountPassword}</div>
       </div>
-      <p style="color:#64748b;font-size:12px;">If you did not request a password reset, you can safely ignore this email.</p>
+      <p style="color:#64748b;font-size:12px;">You can now use this password to sign in to the SmartTrack mobile app.</p>
     </div>
   `;
 
   await dispatchSystemEmail({
     to: recipientEmail,
     recipientName,
-    subject: `CDM SmartTrack Password Reset Code: ${otpCode}`,
+    subject: 'Your CDM SmartTrack Account Password',
     html: htmlContent
   });
 }
@@ -484,10 +487,8 @@ app.post('/api/auth/login', async (req, res) => {
 
 
 // ==========================================
-// FORGOT PASSWORD & OTP / IDENTITY RESET
+// FORGOT PASSWORD (DIRECT GMAIL PASSWORD DELIVERY)
 // ==========================================
-const passwordResetStore = new Map();
-
 app.post('/api/auth/forgot-password', async (req, res) => {
   try {
     const identifier = String(req.body.email || req.body.identifier || req.body.staffId || '').trim().toLowerCase();
@@ -497,7 +498,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
 
     const { data: borrower, error } = await supabase
       .from('borrowers')
-      .select('id, full_name, email, staff_id')
+      .select('id, full_name, email, staff_id, password, is_verified')
       .or(`email.ilike.${identifier},staff_id.ilike.${identifier}`)
       .maybeSingle();
 
@@ -507,18 +508,20 @@ app.post('/api/auth/forgot-password', async (req, res) => {
       return res.status(404).json({ error: 'No borrower account found with that Gmail or Student/Staff ID.' });
     }
 
-    const otpCode = String(Math.floor(100000 + Math.random() * 900000));
-    const resetToken = jwt.sign(
-      {
-        id: borrower.id,
-        email: borrower.email.toLowerCase(),
-        staff_id: String(borrower.staff_id || '').trim().toLowerCase(),
-        otp: otpCode,
-        purpose: 'password_reset'
-      },
-      process.env.JWT_SECRET || 'smarttrack-secret-key',
-      { expiresIn: '15m' }
-    );
+    let passwordToSend = String(borrower.password || '').trim();
+    if (!passwordToSend || passwordToSend.startsWith('$2')) {
+      passwordToSend = `CDM-${Math.floor(100000 + Math.random() * 900000)}`;
+      const { error: updErr } = await supabase
+        .from('borrowers')
+        .update({ password: passwordToSend, is_verified: true })
+        .eq('id', borrower.id);
+      if (updErr) throw updErr;
+    } else if (!borrower.is_verified) {
+      await supabase
+        .from('borrowers')
+        .update({ is_verified: true })
+        .eq('id', borrower.id);
+    }
 
     const [localPart, domainPart] = borrower.email.split('@');
     const maskedEmail = localPart.length > 2
@@ -526,93 +529,21 @@ app.post('/api/auth/forgot-password', async (req, res) => {
       : borrower.email;
 
     try {
-      await sendPasswordResetOtpEmail(borrower.email, borrower.full_name, otpCode);
-      passwordResetStore.set(borrower.email.toLowerCase(), {
-        otp: otpCode,
-        resetToken,
-        expiresAt: Date.now() + 15 * 60 * 1000
-      });
+      await sendAccountPasswordEmail(borrower.email, borrower.full_name, passwordToSend, borrower.staff_id);
       return res.json({
-        mode: 'otp',
-        message: `A 6-digit reset code has been sent to ${maskedEmail}.`,
-        maskedEmail,
-        resetToken
+        sentViaEmail: true,
+        message: `Your password has been sent to ${maskedEmail}. Please check your Gmail inbox (and Spam folder).`,
+        maskedEmail
       });
     } catch (emailErr) {
-      console.warn('Email dispatch unavailable on Render, falling back to account identity verification:', emailErr.message);
-      return res.json({
-        mode: 'identity_verify',
-        message: `Account found (${maskedEmail}). Confirm your registered Student/Staff ID and Gmail below to set a new password.`,
-        maskedEmail,
-        resetToken
+      console.warn('Email dispatch failed on Render:', emailErr.message);
+      return res.status(503).json({
+        error: `Could not send email from Render (${emailErr.message}). Please set BREVO_API_KEY or RESEND_API_KEY in Render Environment Variables so Gmail delivery works over HTTPS.`
       });
     }
   } catch (err) {
     console.error('Forgot password error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to process password reset.' });
-  }
-});
-
-app.post('/api/auth/reset-password', async (req, res) => {
-  try {
-    const { resetToken, otp, verifyEmail, verifyStaffId, newPassword } = req.body;
-    const cleanOtp = String(otp || '').trim();
-    const cleanPassword = String(newPassword || '').trim();
-
-    if (!resetToken || !cleanPassword) {
-      return res.status(400).json({ error: 'Reset session and new password are required.' });
-    }
-    if (cleanPassword.length < 4) {
-      return res.status(400).json({ error: 'New password must be at least 4 characters long.' });
-    }
-
-    let decoded;
-    try {
-      decoded = jwt.verify(resetToken, process.env.JWT_SECRET || 'smarttrack-secret-key');
-    } catch (e) {
-      return res.status(400).json({ error: 'Reset session expired. Please request a reset again.' });
-    }
-
-    if (decoded.purpose !== 'password_reset') {
-      return res.status(400).json({ error: 'Invalid reset token.' });
-    }
-
-    // Verify either via 6-digit OTP or via matching Registered Email + Student/Staff ID
-    if (cleanOtp) {
-      if (String(decoded.otp) !== cleanOtp) {
-        return res.status(400).json({ error: 'Incorrect 6-digit verification code.' });
-      }
-    } else {
-      const inputEmail = String(verifyEmail || '').trim().toLowerCase();
-      const inputStaffId = String(verifyStaffId || '').trim().toLowerCase();
-      if (!inputEmail || !inputStaffId) {
-        return res.status(400).json({ error: 'Please enter both your registered Gmail and Student/Staff ID.' });
-      }
-      if (inputEmail !== decoded.email || (decoded.staff_id && inputStaffId !== decoded.staff_id)) {
-        return res.status(400).json({ error: 'Registered Gmail or Student/Staff ID does not match this account.' });
-      }
-    }
-
-    const { error: updateErr } = await supabase
-      .from('borrowers')
-      .update({
-        password: cleanPassword,
-        is_verified: true
-      })
-      .eq('id', decoded.id);
-
-    if (updateErr) throw updateErr;
-
-    if (decoded.email) {
-      passwordResetStore.delete(decoded.email.toLowerCase());
-    }
-
-    return res.json({
-      message: 'Password updated successfully! You can now sign in with your new password.'
-    });
-  } catch (err) {
-    console.error('Reset password error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to reset password.' });
+    return res.status(500).json({ error: err.message || 'Failed to send password to Gmail.' });
   }
 });
 
