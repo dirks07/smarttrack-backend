@@ -492,8 +492,58 @@ app.post('/api/auth/login', async (req, res) => {
 app.post('/api/auth/forgot-password', async (req, res) => {
   try {
     const identifier = String(req.body.email || req.body.identifier || req.body.staffId || '').trim().toLowerCase();
+    const requestedRole = String(req.body.role || '').trim().toLowerCase();
+
     if (!identifier) {
-      return res.status(400).json({ error: 'Please enter your registered Gmail address or Student/Staff ID.' });
+      return res.status(400).json({ error: 'Please enter your registered Gmail address or Staff/Borrower ID.' });
+    }
+
+    if (requestedRole === 'admin') {
+      const { data: adminUser, error: adminErr } = await supabase
+        .from('profiles')
+        .select('id, full_name, email, staff_id, password_hash, is_verified')
+        .or(`email.ilike.${identifier},staff_id.ilike.${identifier}`)
+        .maybeSingle();
+
+      if (adminErr) throw adminErr;
+
+      if (!adminUser || !adminUser.email) {
+        return res.status(404).json({ error: 'No admin account found with that Gmail or Staff ID.' });
+      }
+
+      let passwordToSend = String(adminUser.password_hash || '').trim();
+      if (!passwordToSend || passwordToSend.startsWith('$2')) {
+        passwordToSend = `ADM-${Math.floor(100000 + Math.random() * 900000)}`;
+        const { error: updErr } = await supabase
+          .from('profiles')
+          .update({ password_hash: passwordToSend, is_verified: true })
+          .eq('id', adminUser.id);
+        if (updErr) throw updErr;
+      } else if (!adminUser.is_verified) {
+        await supabase
+          .from('profiles')
+          .update({ is_verified: true })
+          .eq('id', adminUser.id);
+      }
+
+      const [localPart, domainPart] = adminUser.email.split('@');
+      const maskedEmail = localPart.length > 2
+        ? `${localPart.slice(0, 2)}${'*'.repeat(Math.min(5, localPart.length - 2))}@${domainPart}`
+        : adminUser.email;
+
+      try {
+        await sendAccountPasswordEmail(adminUser.email, adminUser.full_name, passwordToSend, adminUser.staff_id);
+        return res.json({
+          sentViaEmail: true,
+          message: `Admin password has been sent to ${maskedEmail}. Please check your Gmail inbox (and Spam folder).`,
+          maskedEmail
+        });
+      } catch (emailErr) {
+        console.warn('Admin email dispatch failed on Render:', emailErr.message);
+        return res.status(503).json({
+          error: `Could not send email from Render (${emailErr.message}). Please verify BREVO_API_KEY and SENDER_EMAIL in Render.`
+        });
+      }
     }
 
     const { data: borrower, error } = await supabase
@@ -988,7 +1038,9 @@ app.patch('/api/requisitions/:id/status', async (req, res) => {
     }
 
     invalidateCache();
-    return res.json(data);
+    return invalidateCache('requisitions');
+    invalidateCache('items');
+    res.json(data);
   } catch (err) {
     console.error('Status update error:', err);
     res.status(500).json({ error: err.message || 'Internal server error' });
