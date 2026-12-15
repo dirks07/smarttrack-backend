@@ -1098,20 +1098,5 @@ app.delete('/api/requisitions/:id', async (req, res) => {
   }
 });
 
-// Support both /api/auth/login and /api/login so no client ever gets an HTML 404
-app.post('/api/login', (req, res, next) => { req.url = '/api/auth/login'; app.handle(req, res, next); });
-app.post('/api/register', (req, res, next) => { req.url = '/api/auth/register'; app.handle(req, res, next); });
-
-// Force all 404s and crashes to return JSON instead of HTML (<)
-app.use((req, res) => {
-  res.status(404).json({ error: `Route not found: ${req.method} ${req.originalUrl}` });
-});
-app.use((err, req, res, next) => {
-  console.error('Unhandled server error:', err);
-  res.status(500).json({ error: err.message || 'Internal server error' });
-});
-
-// Your existing app.listen(...) stays right below this
-
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => console.log(`SmartTrack Server active on port ${PORT}`));
