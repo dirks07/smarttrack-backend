@@ -58,7 +58,7 @@ function invalidateCache(key) {
 // EMAIL DISPATCH (Nodemailer Gmail SMTP + Brevo Fallback)
 // ==========================================
 async function sendActivationEmail(recipientEmail, recipientName, token, role) {
-  const backendUrl = process.env.RENDER_BASE_URL || 'https://smarttrack-backend-v6l4.onrender.com';
+  const backendUrl = process.env.RENDER_BASE_URL || 'https://smarttrack-backend-9g8b.onrender.com';
   const activationUrl = `${backendUrl}/api/auth/activate?token=${token}&role=${role}`;
   const htmlContent = `
     <div style="background:#090d16;color:#ffffff;padding:32px;font-family:sans-serif;border-radius:12px;max-width:480px;margin:auto;">
