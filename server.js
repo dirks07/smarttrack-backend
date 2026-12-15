@@ -57,6 +57,84 @@ function invalidateCache(key) {
 // ==========================================
 // EMAIL DISPATCH (Nodemailer Gmail SMTP + Brevo Fallback)
 // ==========================================
+async function dispatchEmail({ toEmail, toName, subject, htmlContent }) {
+  const smtpUser = process.env.SMTP_USER || process.env.GMAIL_USER || process.env.EMAIL_USER;
+  const smtpPass = process.env.SMTP_PASS || process.env.GMAIL_PASS || process.env.EMAIL_PASS;
+  let lastSmtpError = null;
+
+  if (smtpUser && smtpPass) {
+    try {
+      const port = Number(process.env.SMTP_PORT || 465);
+      const transporter = nodemailer.createTransport({
+        host: process.env.SMTP_HOST || 'smtp.gmail.com',
+        port,
+        secure: port === 465,
+        connectionTimeout: 8000,
+        greetingTimeout: 8000,
+        socketTimeout: 10000,
+        auth: { user: smtpUser.trim(), pass: smtpPass.trim() }
+      });
+
+      await transporter.sendMail({
+        from: `"CDM SmartTrack" <${smtpUser.trim()}>`,
+        to: toEmail.trim(),
+        subject,
+        html: htmlContent
+      });
+      return;
+    } catch (smtpErr) {
+      lastSmtpError = smtpErr;
+      console.warn('SMTP send failed or timed out, checking HTTP API fallback:', smtpErr.message);
+    }
+  }
+
+  if (process.env.RESEND_API_KEY) {
+    const senderEmail = process.env.SENDER_EMAIL || 'onboarding@resend.dev';
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${process.env.RESEND_API_KEY.trim()}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from: `CDM SmartTrack <${senderEmail.trim()}>`,
+        to: [toEmail.trim()],
+        subject,
+        html: htmlContent
+      })
+    });
+    if (response.ok) return;
+    const errText = await response.text();
+    throw new Error(`Resend error: ${errText}`);
+  }
+
+  if (process.env.BREVO_API_KEY) {
+    const senderEmail = process.env.SENDER_EMAIL || 'dirkshaned@gmail.com';
+    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'accept': 'application/json',
+        'api-key': process.env.BREVO_API_KEY.trim(),
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({
+        sender: { name: 'CDM SmartTrack', email: senderEmail.trim() },
+        to: [{ email: toEmail.trim(), name: (toName || 'Borrower').trim() }],
+        subject,
+        htmlContent
+      })
+    });
+    if (response.ok) return;
+    const errText = await response.text();
+    throw new Error(`Brevo error: ${errText}`);
+  }
+
+  if (lastSmtpError) {
+    throw new Error(`Gmail SMTP blocked/timed out on Render (${lastSmtpError.message}). Add BREVO_API_KEY or RESEND_API_KEY in Render Environment Variables.`);
+  }
+  throw new Error('No email provider configured on Render (set BREVO_API_KEY, RESEND_API_KEY, or SMTP_USER/SMTP_PASS).');
+}
+
 async function sendActivationEmail(recipientEmail, recipientName, token, role) {
   const backendUrl = process.env.RENDER_BASE_URL || 'https://smarttrack-backend-9g8b.onrender.com';
   const activationUrl = `${backendUrl}/api/auth/activate?token=${token}&role=${role}`;
@@ -72,124 +150,36 @@ async function sendActivationEmail(recipientEmail, recipientName, token, role) {
       <p style="color:#64748b;font-size:12px;">Link: ${activationUrl}</p>
     </div>
   `;
-
-  const smtpUser = process.env.SMTP_USER || process.env.GMAIL_USER || process.env.EMAIL_USER;
-  const smtpPass = process.env.SMTP_PASS || process.env.GMAIL_PASS || process.env.EMAIL_PASS;
-
-  if (smtpUser && smtpPass) {
-    const port = Number(process.env.SMTP_PORT || 587);
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST || 'smtp.gmail.com',
-      port,
-      secure: port === 465,
-      requireTLS: port === 587,
-      auth: { user: smtpUser.trim(), pass: smtpPass.replace(/\s+/g, '').trim() },
-      tls: { rejectUnauthorized: false },
-      connectionTimeout: 15000,
-      greetingTimeout: 15000,
-      socketTimeout: 20000
-    });
-
-    await transporter.sendMail({
-      from: `"CDM SmartTrack" <${smtpUser.trim()}>`,
-      to: recipientEmail.trim(),
-      subject: 'Activate Your CDM SmartTrack Account',
-      html: htmlContent
-    });
-    return;
-  }
-
-  if (!process.env.BREVO_API_KEY) {
-    throw new Error('Email service not configured: set GMAIL_USER and GMAIL_PASS (16-char Google App Password) in Render Environment Variables.');
-  }
-
-  if (process.env.BREVO_API_KEY) {
-    const senderEmail = process.env.SENDER_EMAIL || 'dirkshaned@gmail.com';
-    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        'accept': 'application/json',
-        'api-key': process.env.BREVO_API_KEY.trim(),
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        sender: { name: 'CDM SmartTrack', email: senderEmail.trim() },
-        to: [{ email: recipientEmail.trim(), name: recipientName.trim() }],
-        subject: 'Activate Your CDM SmartTrack Account',
-        htmlContent
-      })
-    });
-    if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`Brevo error: ${errText}`);
-    }
-  }
+  await dispatchEmail({
+    toEmail: recipientEmail,
+    toName: recipientName,
+    subject: 'Activate Your CDM SmartTrack Account',
+    htmlContent
+  });
 }
 
-
-async function sendPasswordResetOtpEmail(recipientEmail, recipientName, otpCode) {
+async function sendPasswordRecoveryEmail(recipientEmail, recipientName, passwordOrTemp, isTemp = false) {
   const htmlContent = `
-    <div style="background:#090d16;color:#ffffff;padding:32px;font-family:sans-serif;border-radius:12px;max-width:480px;margin:auto;border:1px solid #1e293b;">
-      <h2 style="color:#10b981;margin-bottom:6px;">CDM SMARTTRACK</h2>
-      <p style="color:#94a3b8;font-size:13px;margin-bottom:20px;">Password Reset Verification Code</p>
+    <div style="background:#090d16;color:#ffffff;padding:32px;font-family:sans-serif;border-radius:12px;max-width:480px;margin:auto;">
+      <h2 style="color:#10b981;margin-bottom:8px;">CDM SMARTTRACK</h2>
+      <p style="color:#94a3b8;font-size:14px;margin-bottom:20px;">Account Password Recovery</p>
       <p style="font-size:15px;color:#f1f5f9;">Hello <strong>${recipientName || 'Borrower'}</strong>,</p>
-      <p style="color:#94a3b8;font-size:14px;line-height:1.5;">Use the 6-digit verification code below in the SmartTrack mobile app to reset your password. This code expires in <strong>15 minutes</strong>.</p>
-      <div style="margin:24px 0;text-align:center;background:#0f172a;border:1px solid #10b981;border-radius:10px;padding:18px;">
-        <span style="font-size:30px;font-weight:bold;letter-spacing:8px;color:#10b981;font-family:monospace;">${otpCode}</span>
+      <p style="color:#94a3b8;font-size:14px;line-height:1.5;">
+        ${isTemp ? 'Your account password has been reset to a temporary password:' : 'Here are your CDM SmartTrack sign-in credentials:'}
+      </p>
+      <div style="background:#0f172a;border:1px solid #1e293b;padding:14px 18px;border-radius:8px;margin:20px 0;">
+        <p style="margin:0 0 6px 0;color:#94a3b8;font-size:12px;">Email: <strong style="color:#f8fafc;">${recipientEmail}</strong></p>
+        <p style="margin:0;color:#94a3b8;font-size:12px;">${isTemp ? 'Temporary Password' : 'Password'}: <strong style="color:#10b981;font-size:16px;">${passwordOrTemp}</strong></p>
       </div>
-      <p style="color:#64748b;font-size:12px;">If you did not request a password reset, you can safely ignore this email.</p>
+      <p style="color:#64748b;font-size:12px;">Return to the PSO SmartTrack mobile app and sign in with these credentials.</p>
     </div>
   `;
-
-  const smtpUser = process.env.SMTP_USER || process.env.GMAIL_USER || process.env.EMAIL_USER;
-  const smtpPass = process.env.SMTP_PASS || process.env.GMAIL_PASS || process.env.EMAIL_PASS;
-
-  if (smtpUser && smtpPass) {
-    const port = Number(process.env.SMTP_PORT || 587);
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST || 'smtp.gmail.com',
-      port,
-      secure: port === 465,
-      requireTLS: port === 587,
-      auth: { user: smtpUser.trim(), pass: smtpPass.replace(/\s+/g, '').trim() },
-      tls: { rejectUnauthorized: false },
-      connectionTimeout: 15000,
-      greetingTimeout: 15000,
-      socketTimeout: 20000
-    });
-
-    await transporter.sendMail({
-      from: `"CDM SmartTrack" <${smtpUser.trim()}>`,
-      to: recipientEmail.trim(),
-      subject: `CDM SmartTrack Password Reset Code: ${otpCode}`,
-      html: htmlContent
-    });
-    return;
-  }
-
-  if (!process.env.BREVO_API_KEY) {
-    throw new Error('Email service not configured: set GMAIL_USER and GMAIL_PASS in Render Environment Variables.');
-  }
-
-  const senderEmail = process.env.SENDER_EMAIL || 'dirkshaned@gmail.com';
-  const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-    method: 'POST',
-    headers: {
-      'accept': 'application/json',
-      'api-key': process.env.BREVO_API_KEY.trim(),
-      'content-type': 'application/json'
-    },
-    body: JSON.stringify({
-      sender: { name: 'CDM SmartTrack', email: senderEmail.trim() },
-      to: [{ email: recipientEmail.trim(), name: (recipientName || 'Borrower').trim() }],
-      subject: `CDM SmartTrack Password Reset Code: ${otpCode}`,
-      htmlContent
-    })
+  await dispatchEmail({
+    toEmail: recipientEmail,
+    toName: recipientName,
+    subject: 'CDM SmartTrack — Your Account Password',
+    htmlContent
   });
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Brevo error: ${errText}`);
-  }
 }
 
 // ==========================================
@@ -236,35 +226,12 @@ app.post('/api/auth/register', async (req, res) => {
     if (role === 'admin') {
       const { data: existing } = await supabase
         .from('profiles')
-        .select('id, email, staff_id, is_verified')
+        .select('id, email, staff_id')
         .or(`email.ilike.${cleanEmail}${resolvedStaffId ? `,staff_id.eq.${resolvedStaffId}` : ''}`)
         .maybeSingle();
 
-      if (existing && existing.is_verified) {
+      if (existing) {
         return res.status(400).json({ error: 'An admin with this email or Staff ID already exists.' });
-      }
-
-      if (existing && !existing.is_verified) {
-        await supabase
-          .from('profiles')
-          .update({
-            full_name: resolvedName,
-            staff_id: resolvedStaffId || existing.staff_id || null,
-            password_hash: cleanPassword,
-            department: resolvedDept
-          })
-          .eq('id', existing.id);
-
-        const token = jwt.sign(
-          { id: existing.id, role: 'admin' },
-          process.env.JWT_SECRET || 'smarttrack-secret-key',
-          { expiresIn: '1d' }
-        );
-
-        await sendActivationEmail(cleanEmail, resolvedName, token, 'admin');
-        return res.status(200).json({
-          message: 'Activation email re-sent! Please check your Gmail inbox and Spam folder.'
-        });
       }
 
       const { data, error } = await supabase
@@ -289,7 +256,9 @@ app.post('/api/auth/register', async (req, res) => {
         { expiresIn: '1d' }
       );
 
-      await sendActivationEmail(cleanEmail, resolvedName, token, 'admin');
+      sendActivationEmail(cleanEmail, resolvedName, token, 'admin').catch(err =>
+        console.error('Mail send error:', err.message)
+      );
 
       return res.status(201).json({
         message: 'Registration successful! An activation link has been sent to your email.'
@@ -297,37 +266,12 @@ app.post('/api/auth/register', async (req, res) => {
     } else {
       const { data: existing } = await supabase
         .from('borrowers')
-        .select('id, email, staff_id, is_verified')
+        .select('id, email, staff_id')
         .or(`email.ilike.${cleanEmail}${resolvedStaffId ? `,staff_id.eq.${resolvedStaffId}` : ''}`)
         .maybeSingle();
 
-      if (existing && existing.is_verified) {
+      if (existing) {
         return res.status(400).json({ error: 'A borrower with this email or ID is already registered.' });
-      }
-
-      if (existing && !existing.is_verified) {
-        const updatePayload = {
-          full_name: resolvedName,
-          password: cleanPassword,
-          department: resolvedDept
-        };
-        if (resolvedStaffId) updatePayload.staff_id = resolvedStaffId;
-
-        await supabase
-          .from('borrowers')
-          .update(updatePayload)
-          .eq('id', existing.id);
-
-        const token = jwt.sign(
-          { id: existing.id, role: 'borrower' },
-          process.env.JWT_SECRET || 'smarttrack-secret-key',
-          { expiresIn: '1d' }
-        );
-
-        await sendActivationEmail(cleanEmail, resolvedName, token, 'borrower');
-        return res.status(200).json({
-          message: 'Activation email re-sent! Please check your Gmail inbox and Spam folder.'
-        });
       }
 
       const insertPayload = {
@@ -353,7 +297,9 @@ app.post('/api/auth/register', async (req, res) => {
         { expiresIn: '1d' }
       );
 
-      await sendActivationEmail(cleanEmail, resolvedName, token, 'borrower');
+      sendActivationEmail(cleanEmail, resolvedName, token, 'borrower').catch(err =>
+        console.error('Mail send error:', err.message)
+      );
 
       return res.status(201).json({
         message: 'Registration successful! An activation link has been sent to your email.'
@@ -481,106 +427,56 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-
-// ==========================================
-// FORGOT PASSWORD & OTP RESET (MOBILE & WEB)
-// ==========================================
-const passwordResetStore = new Map();
-
 app.post('/api/auth/forgot-password', async (req, res) => {
   try {
-    const identifier = String(req.body.email || req.body.identifier || req.body.staffId || '').trim().toLowerCase();
-    if (!identifier) {
-      return res.status(400).json({ error: 'Please enter your registered Gmail address or Student/Staff ID.' });
+    const rawIdent = String(req.body?.identifier || req.body?.email || '').trim().toLowerCase();
+    if (!rawIdent) {
+      return res.status(400).json({ error: 'Please enter your registered Gmail address or Borrower ID.' });
     }
 
-    const { data: borrower, error } = await supabase
-      .from('borrowers')
-      .select('id, full_name, email, staff_id')
-      .or(`email.ilike.${identifier},staff_id.ilike.${identifier}`)
-      .maybeSingle();
+    const [borrowerRes, adminRes] = await Promise.all([
+      supabase
+        .from('borrowers')
+        .select('*')
+        .or(`email.ilike.${rawIdent},staff_id.ilike.${rawIdent}`)
+        .maybeSingle(),
+      supabase
+        .from('profiles')
+        .select('*')
+        .or(`email.ilike.${rawIdent},staff_id.ilike.${rawIdent}`)
+        .maybeSingle()
+    ]);
 
-    if (error) throw error;
-
-    if (!borrower || !borrower.email) {
-      return res.status(404).json({ error: 'No borrower account found with that email or Student/Staff ID.' });
+    const borrower = borrowerRes.data;
+    if (borrower && borrower.email) {
+      let passToSend = borrower.password || '';
+      let isTemp = false;
+      if (!passToSend || passToSend.startsWith('$2')) {
+        passToSend = `CDM-${Math.floor(100000 + Math.random() * 900000)}`;
+        isTemp = true;
+        await supabase.from('borrowers').update({ password: passToSend }).eq('id', borrower.id);
+      }
+      await sendPasswordRecoveryEmail(borrower.email, borrower.full_name, passToSend, isTemp);
+      return res.json({
+        message: `Your password has been sent to ${borrower.email}. Check Spam if not in Primary.`
+      });
     }
 
-    const otpCode = String(Math.floor(100000 + Math.random() * 900000));
-    const resetToken = jwt.sign(
-      { id: borrower.id, email: borrower.email.toLowerCase(), otp: otpCode, purpose: 'password_reset' },
-      process.env.JWT_SECRET || 'smarttrack-secret-key',
-      { expiresIn: '15m' }
-    );
+    const admin = adminRes.data;
+    if (admin && admin.email) {
+      const tempPass = `CDM-${Math.floor(100000 + Math.random() * 900000)}`;
+      const hashed = await bcrypt.hash(tempPass, 10);
+      await supabase.from('profiles').update({ password_hash: hashed }).eq('id', admin.id);
+      await sendPasswordRecoveryEmail(admin.email, admin.full_name, tempPass, true);
+      return res.json({
+        message: `A temporary password has been sent to ${admin.email}. Check Spam if not in Primary.`
+      });
+    }
 
-    passwordResetStore.set(borrower.email.toLowerCase(), {
-      otp: otpCode,
-      resetToken,
-      expiresAt: Date.now() + 15 * 60 * 1000
-    });
-
-    await sendPasswordResetOtpEmail(borrower.email, borrower.full_name, otpCode);
-
-    const [localPart, domainPart] = borrower.email.split('@');
-    const maskedEmail = localPart.length > 2
-      ? `${localPart.slice(0, 2)}${'*'.repeat(Math.min(5, localPart.length - 2))}@${domainPart}`
-      : borrower.email;
-
-    return res.json({
-      message: `A 6-digit reset code has been sent to ${maskedEmail}.`,
-      maskedEmail,
-      resetToken
-    });
+    return res.status(404).json({ error: 'No account found with that Gmail address or Borrower ID.' });
   } catch (err) {
     console.error('Forgot password error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to send password reset code.' });
-  }
-});
-
-app.post('/api/auth/reset-password', async (req, res) => {
-  try {
-    const { resetToken, otp, newPassword } = req.body;
-    const cleanOtp = String(otp || '').trim();
-    const cleanPassword = String(newPassword || '').trim();
-
-    if (!resetToken || !cleanOtp || !cleanPassword) {
-      return res.status(400).json({ error: 'Reset code and new password are required.' });
-    }
-    if (cleanPassword.length < 4) {
-      return res.status(400).json({ error: 'New password must be at least 4 characters long.' });
-    }
-
-    let decoded;
-    try {
-      decoded = jwt.verify(resetToken, process.env.JWT_SECRET || 'smarttrack-secret-key');
-    } catch (e) {
-      return res.status(400).json({ error: 'Reset code has expired or is invalid. Please request a new code.' });
-    }
-
-    if (decoded.purpose !== 'password_reset' || String(decoded.otp) !== cleanOtp) {
-      return res.status(400).json({ error: 'Incorrect 6-digit verification code.' });
-    }
-
-    const { error: updateErr } = await supabase
-      .from('borrowers')
-      .update({
-        password: cleanPassword,
-        is_verified: true
-      })
-      .eq('id', decoded.id);
-
-    if (updateErr) throw updateErr;
-
-    if (decoded.email) {
-      passwordResetStore.delete(decoded.email.toLowerCase());
-    }
-
-    return res.json({
-      message: 'Password updated successfully! You can now sign in with your new password.'
-    });
-  } catch (err) {
-    console.error('Reset password error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to reset password.' });
+    return res.status(500).json({ error: err.message || 'Failed to send password recovery email.' });
   }
 });
 
@@ -606,8 +502,7 @@ app.get('/api/catalog', async (req, res) => {
     const normalized = rows.map(item => {
       const rawCategory = String(item.category || item.item_category || 'Equipment').trim();
       const rawDestination = String(item.destination || '').trim().toLowerCase();
-      const isUnserviceable = /\[UNSERVICEABLE\]/i.test(rawCategory) || String(item.serviceability || '').toLowerCase() === 'unserviceable';
-      let cleanCategory = rawCategory.replace(/\[RECORDS_ONLY\]/ig, '').replace(/\[UNSERVICEABLE\]/ig, '').trim();
+      let cleanCategory = rawCategory.replace(/\[RECORDS_ONLY\]/ig, '').trim();
       let cleanLocation = item.location || null;
       let recordsOnly = Boolean(item.records_only) ||
         /\[RECORDS_ONLY\]/i.test(rawCategory) ||
@@ -639,7 +534,6 @@ app.get('/api/catalog', async (req, res) => {
         item_category: cleanCategory || 'Equipment',
         destination: recordsOnly ? 'Other' : 'Catalog',
         records_only: recordsOnly,
-        serviceability: isUnserviceable ? 'Unserviceable' : 'Serviceable',
         location: cleanLocation,
         title: item.name,
         equipmentName: item.name,
@@ -741,138 +635,6 @@ app.post('/api/catalog', async (req, res) => {
   }
 });
 
-async function handleUpdateCatalogItemRoute(req, res) {
-  try {
-    const rawId = decodeURIComponent(req.params.id || '').trim();
-    const { sku, name, category, location, total_quantity, available_quantity } = req.body || {};
-
-    let existing = null;
-    if (rawId) {
-      const byId = await supabase.from('items').select('*').eq('id', rawId).maybeSingle();
-      if (byId.data) existing = byId.data;
-      if (!existing) {
-        const bySku = await supabase.from('items').select('*').eq('sku', rawId).maybeSingle();
-        if (bySku.data) existing = bySku.data;
-      }
-    }
-    if (!existing && sku) {
-      const byBodySku = await supabase.from('items').select('*').eq('sku', String(sku).trim()).maybeSingle();
-      if (byBodySku.data) existing = byBodySku.data;
-    }
-
-    if (!existing) {
-      return res.status(404).json({ error: 'Catalog item not found.' });
-    }
-
-    const parsedTotal =
-      total_quantity !== undefined && total_quantity !== null && total_quantity !== ''
-        ? parseInt(total_quantity, 10)
-        : Number(existing.total_quantity ?? 0);
-
-    const parsedAvail =
-      available_quantity !== undefined && available_quantity !== null && available_quantity !== ''
-        ? parseInt(available_quantity, 10)
-        : Number(existing.available_quantity ?? existing.availability ?? 0);
-
-    if (Number.isNaN(parsedTotal) || Number.isNaN(parsedAvail) || parsedTotal < 0 || parsedAvail < 0) {
-      return res.status(400).json({ error: 'Total and available quantities must be valid non-negative integers.' });
-    }
-
-    if (parsedAvail > parsedTotal) {
-      return res.status(400).json({
-        error: `Available quantity (${parsedAvail}) cannot exceed total quantity (${parsedTotal}).`
-      });
-    }
-
-    const updatePayload = {
-      sku: sku !== undefined && String(sku).trim() !== '' ? String(sku).trim() : existing.sku,
-      name: name !== undefined && String(name).trim() !== '' ? String(name).trim() : existing.name,
-      category: category !== undefined ? String(category).trim() : existing.category,
-      total_quantity: parsedTotal,
-      available_quantity: parsedAvail,
-      updated_at: new Date().toISOString()
-    };
-
-    if (location !== undefined) {
-      updatePayload.location = location ? String(location).trim() : null;
-    }
-
-    let updateRes = await supabase
-      .from('items')
-      .update(updatePayload)
-      .filter('id', 'eq', existing.id)
-      .select()
-      .single();
-
-    if (updateRes.error) {
-      const fallbackPayload = {
-        sku: updatePayload.sku,
-        name: updatePayload.name,
-        category: updatePayload.category,
-        total_quantity: parsedTotal
-      };
-      if (/available_quantity/i.test(updateRes.error.message || '')) {
-        fallbackPayload.availability = parsedAvail;
-      } else {
-        fallbackPayload.available_quantity = parsedAvail;
-      }
-      updateRes = await supabase
-        .from('items')
-        .update(fallbackPayload)
-        .filter('id', 'eq', existing.id)
-        .select()
-        .single();
-    }
-
-    if (updateRes.error) throw updateRes.error;
-
-    invalidateCache('catalog');
-    return res.json({
-      ...updateRes.data,
-      total_quantity: Number(updateRes.data.total_quantity ?? parsedTotal),
-      available_quantity: Number(updateRes.data.available_quantity ?? updateRes.data.availability ?? parsedAvail)
-    });
-  } catch (err) {
-    console.error('Update catalog item error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to update catalog item.' });
-  }
-}
-
-app.put('/api/catalog/:id', handleUpdateCatalogItemRoute);
-app.patch('/api/catalog/:id', handleUpdateCatalogItemRoute);
-
-app.delete('/api/catalog/:id', async (req, res) => {
-  try {
-    const rawId = decodeURIComponent(req.params.id || '').trim();
-    let existing = null;
-    const byId = await supabase.from('items').select('id').eq('id', rawId).maybeSingle();
-    if (byId.data) {
-      existing = byId.data;
-    } else {
-      const bySku = await supabase.from('items').select('id').eq('sku', rawId).maybeSingle();
-      if (bySku.data) existing = bySku.data;
-    }
-
-    if (!existing) {
-      return res.status(404).json({ error: 'Catalog item not found.' });
-    }
-
-    const { error } = await supabase
-      .from('items')
-      .delete()
-      .filter('id', 'eq', existing.id);
-
-    if (error) throw error;
-
-    invalidateCache('catalog');
-    return res.json({ message: 'Catalog item deleted successfully.' });
-  } catch (err) {
-    console.error('Delete catalog item error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to delete catalog item.' });
-  }
-});
-
-
 // ==========================================
 // REQUISITION ROUTES
 // ==========================================
@@ -884,37 +646,6 @@ app.post('/api/requisitions', async (req, res) => {
     const bId = (borrower_id && borrower_id.trim()) ? borrower_id.trim() : 'STU-001';
     const resolvedItem = item_name || 'Equipment Item';
     const resolvedItemId = String(item_id || equipment_id || '');
-
-    // Keep only the single latest __SYS_CATALOG_SYNC__ row so requisitions never bloat
-    if (bName === '__SYS_CATALOG_SYNC__' || bId === '__SYS_CATALOG_SYNC__') {
-      const { data: existingSync } = await supabase
-        .from('requisitions')
-        .select('id')
-        .or('borrower_name.eq.__SYS_CATALOG_SYNC__,borrower_id.eq.__SYS_CATALOG_SYNC__')
-        .order('requested_at', { ascending: false });
-
-      if (existingSync && existingSync.length > 0) {
-        const keepId = existingSync[0].id;
-        if (existingSync.length > 1) {
-          const staleIds = existingSync.slice(1).map(r => r.id);
-          await supabase.from('requisitions').delete().in('id', staleIds);
-        }
-        const { data: updatedSync, error: syncErr } = await supabase
-          .from('requisitions')
-          .update({
-            item_name: resolvedItem,
-            requested_at: new Date().toISOString()
-          })
-          .eq('id', keepId)
-          .select()
-          .single();
-
-        if (syncErr) return res.status(500).json({ error: syncErr.message });
-        invalidateCache('requisitions');
-        return res.status(200).json(updatedSync);
-      }
-    }
-
     const ticketNo = 'ST-' + Math.floor(100000 + Math.random() * 900000);
 
     const insertPayload = {
@@ -945,10 +676,10 @@ app.post('/api/requisitions', async (req, res) => {
     }
 
     invalidateCache('requisitions');
-    return res.status(201).json(data);
+    res.status(201).json(data);
   } catch (err) {
     console.error('Requisition creation error:', err);
-    return res.status(500).json({ error: err.message });
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -959,30 +690,18 @@ app.get('/api/requisitions', async (req, res) => {
       return res.json(cached);
     }
 
-    const limit = Math.min(parseInt(req.query.limit, 10) || 300, 1000);
     const { data, error } = await supabase
       .from('requisitions')
-      .select('id, ticket_no, borrower_id, borrower_name, item_id, equipment_id, item_name, quantity, purpose, status, requested_at, dispatched_at, returned_at')
-      .order('requested_at', { ascending: false })
-      .limit(limit);
+      .select('*')
+      .order('requested_at', { ascending: false });
 
     if (error) throw error;
-
-    // Deduplicate __SYS_CATALOG_SYNC__ rows so only the newest sync snapshot is returned
-    let seenSync = false;
-    const rows = (data || []).filter(r => {
-      if (r.borrower_name === '__SYS_CATALOG_SYNC__' || r.borrower_id === '__SYS_CATALOG_SYNC__') {
-        if (seenSync) return false;
-        seenSync = true;
-      }
-      return true;
-    });
-
+    const rows = data || [];
     setCache('requisitions', rows);
-    return res.json(rows);
+    res.json(rows);
   } catch (err) {
     console.error('Fetch requisitions error:', err);
-    return res.status(500).json({ error: err.message });
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -1007,11 +726,7 @@ app.get('/api/requisitions/borrower/:identifier', async (req, res) => {
 app.patch('/api/requisitions/:id/status', async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body || {};
-
-    if (!id || !status) {
-      return res.status(400).json({ error: 'Requisition ID and status are required.' });
-    }
+    const { status } = req.body;
 
     const updatePayload = { status };
     if (status === 'claimed') {
@@ -1025,31 +740,34 @@ app.patch('/api/requisitions/:id/status', async (req, res) => {
       .update(updatePayload)
       .filter('id', 'eq', id)
       .select()
-      .maybeSingle();
+      .single();
 
     if (error) {
       console.error('Requisition status update error:', error);
       return res.status(500).json({ error: error.message });
     }
 
-    if (!data) {
-      return res.status(404).json({ error: 'Requisition ticket not found.' });
-    }
-
-    if (data.item_name && (status === 'claimed' || status === 'returned')) {
-      try {
+    try {
+      if (data && data.item_name) {
         const { data: itemData } = await supabase
           .from('items')
-          .select('id, total_quantity, available_quantity, availability')
+          .select('*')
           .ilike('name', data.item_name.trim())
           .maybeSingle();
 
         if (itemData) {
           const qtyDelta = parseInt(data.quantity, 10) || 1;
           const currentAvail = Number(itemData.available_quantity ?? itemData.availability ?? 0);
-          const newQty = status === 'claimed'
-            ? Math.max(0, currentAvail - qtyDelta)
-            : Math.min(Number(itemData.total_quantity || 0), currentAvail + qtyDelta);
+          let newQty = currentAvail;
+
+          if (status === 'claimed') {
+            newQty = Math.max(0, currentAvail - qtyDelta);
+          } else if (status === 'returned') {
+            newQty = Math.min(
+              Number(itemData.total_quantity || 0),
+              currentAvail + qtyDelta
+            );
+          }
 
           const { error: stockErr } = await supabase
             .from('items')
@@ -1063,16 +781,16 @@ app.patch('/api/requisitions/:id/status', async (req, res) => {
               .filter('id', 'eq', itemData.id);
           }
         }
-      } catch (stockErr) {
-        console.warn('Inventory quantity adjust warning (non-fatal):', stockErr.message);
       }
+    } catch (stockErr) {
+      console.warn('Inventory quantity adjust warning (non-fatal):', stockErr.message);
     }
 
     invalidateCache();
-    return res.json({ success: true, ...data });
+    return res.json(data);
   } catch (err) {
     console.error('Status update error:', err);
-    return res.status(500).json({ error: err.message || 'Internal server error' });
+    res.status(500).json({ error: err.message || 'Internal server error' });
   }
 });
 
@@ -1096,6 +814,20 @@ app.delete('/api/requisitions/:id', async (req, res) => {
     console.error('Fatal delete error:', err);
     return res.status(500).json({ error: err.message || 'Internal server error' });
   }
+});
+
+// Support both /api/auth/* and /api/* aliases so clients never hit a 404
+app.post('/api/login', (req, res, next) => { req.url = '/api/auth/login'; app.handle(req, res, next); });
+app.post('/api/register', (req, res, next) => { req.url = '/api/auth/register'; app.handle(req, res, next); });
+app.post('/api/forgot-password', (req, res, next) => { req.url = '/api/auth/forgot-password'; app.handle(req, res, next); });
+
+// Force all 404s and unhandled errors to return JSON instead of HTML (<)
+app.use((req, res) => {
+  res.status(404).json({ error: `Route not found: ${req.method} ${req.originalUrl}` });
+});
+app.use((err, req, res, next) => {
+  console.error('Unhandled server error:', err);
+  res.status(500).json({ error: err.message || 'Internal server error' });
 });
 
 const PORT = process.env.PORT || 5000;
