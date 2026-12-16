@@ -635,6 +635,67 @@ app.post('/api/catalog', async (req, res) => {
   }
 });
 
+app.put('/api/catalog/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { sku, name, category, total_quantity, available_quantity } = req.body;
+    const cleanSku = String(sku || '').trim();
+
+    const updatePayload = {
+      updated_at: new Date().toISOString()
+    };
+    if (cleanSku) updatePayload.sku = cleanSku;
+    if (name !== undefined) updatePayload.name = String(name).trim();
+    if (category !== undefined) updatePayload.category = String(category).trim();
+    if (total_quantity !== undefined) updatePayload.total_quantity = parseInt(total_quantity, 10) || 0;
+    if (available_quantity !== undefined) updatePayload.available_quantity = parseInt(available_quantity, 10) || 0;
+
+    let query = supabase.from('items').update(updatePayload);
+    if (/^[0-9a-f-]{36}$/i.test(id) || /^\d+$/.test(id)) {
+      query = query.eq('id', id);
+    } else {
+      query = query.eq('sku', cleanSku || id);
+    }
+
+    let updateResult = await query.select().maybeSingle();
+    if (updateResult.error && /available_quantity/i.test(updateResult.error.message || '')) {
+      const legacyPayload = { ...updatePayload, availability: updatePayload.available_quantity };
+      delete legacyPayload.available_quantity;
+      let legacyQuery = supabase.from('items').update(legacyPayload);
+      legacyQuery = (/^[0-9a-f-]{36}$/i.test(id) || /^\d+$/.test(id))
+        ? legacyQuery.eq('id', id)
+        : legacyQuery.eq('sku', cleanSku || id);
+      updateResult = await legacyQuery.select().maybeSingle();
+    }
+
+    if (updateResult.error) throw updateResult.error;
+    invalidateCache('catalog');
+    res.json(updateResult.data || { updated: true });
+  } catch (err) {
+    console.error('Catalog PUT error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/catalog/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    let query = supabase.from('items').delete();
+    if (/^[0-9a-f-]{36}$/i.test(id) || /^\d+$/.test(id)) {
+      query = query.eq('id', id);
+    } else {
+      query = query.eq('sku', id);
+    }
+    const { error } = await query;
+    if (error) throw error;
+    invalidateCache('catalog');
+    res.json({ deleted: true });
+  } catch (err) {
+    console.error('Catalog DELETE error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ==========================================
 // REQUISITION ROUTES
 // ==========================================
